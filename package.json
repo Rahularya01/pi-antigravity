@@ -81,7 +81,7 @@
     "undici": "^8.12.4"
   },
   "resolutions": {
-    "undici": "8.12.4",
+    "undici": "8.14.0",
     "minimatch": "11.0.3"
   }
 }
