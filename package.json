@@ -1,7 +1,7 @@
 {
   "name": "pi-antigravity",
-  "version": "0.16.0",
-  "description": "Personal Antigravity / Cloud Code Assist provider for Pi Coding Agent",
+  "version": "0.17.0",
+  "description": "Antigravity ACP provider for Pi Coding Agent (via official agy CLI)",
   "author": "Rahul Arya",
   "license": "MIT",
   "repository": {
@@ -35,15 +35,13 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src scripts/test-web-fetch.ts scripts/test-reader-foundations.ts scripts/smoke-fetch-policy.ts",
+    "lint": "eslint src scripts/test-acp-protocol.ts scripts/test-acp-stream.ts scripts/test-acp-features.ts scripts/test-provider-registration.ts",
     "lint:fix": "eslint src --fix",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "security-check": "node scripts/run-ts.mjs scripts/security-check.ts",
-    "test": "node scripts/run-ts.mjs scripts/test-sanitize-text.ts && node scripts/run-ts.mjs scripts/test-model-routing.ts && node scripts/run-ts.mjs scripts/test-model-discovery.ts && node scripts/run-ts.mjs scripts/test-usage-formatter.ts && node scripts/run-ts.mjs scripts/test-model-pricing.ts && node scripts/run-ts.mjs scripts/test-stream-sse.ts && node scripts/run-ts.mjs scripts/test-stream-header-deadline.ts && node scripts/run-ts.mjs scripts/test-http-proxy.ts && node scripts/run-ts.mjs scripts/test-oauth-proxy.ts && node scripts/run-ts.mjs scripts/test-oauth-fetch.ts && node scripts/run-ts.mjs scripts/test-image-gen.ts && node scripts/run-ts.mjs scripts/test-native-images.ts && node scripts/run-ts.mjs scripts/test-transcript-context.ts && node scripts/run-ts.mjs scripts/test-inline-system.ts && node scripts/run-ts.mjs scripts/test-accounts.ts && node scripts/run-ts.mjs scripts/test-search.ts && node scripts/run-ts.mjs scripts/test-search-citations.ts && node scripts/run-ts.mjs scripts/test-web-fetch.ts && node scripts/run-ts.mjs scripts/test-reader-foundations.ts && node scripts/run-ts.mjs scripts/test-extra-tools-toggle.ts && node scripts/run-ts.mjs scripts/test-fetch-tool-toggle.ts && node scripts/run-ts.mjs scripts/test-provider-registration.ts && node scripts/run-ts.mjs scripts/test-stream-recovery.ts && node scripts/run-ts.mjs scripts/test-capacity-retry.ts && node scripts/run-ts.mjs scripts/test-enterprise-and-capacity.ts",
-    "smoke:fetch": "node scripts/run-ts.mjs scripts/smoke-web-fetch.mjs",
-    "smoke:tools": "node scripts/run-ts.mjs scripts/smoke-tool-schema.ts",
-    "smoke:models": "node scripts/run-ts.mjs scripts/smoke-all-models.mjs",
+    "test": "node scripts/run-ts.mjs scripts/test-sanitize-text.ts && node scripts/run-ts.mjs scripts/test-model-pricing.ts && node scripts/run-ts.mjs scripts/test-provider-registration.ts && node scripts/run-ts.mjs scripts/test-acp-protocol.ts && node scripts/run-ts.mjs scripts/test-acp-stream.ts && node scripts/run-ts.mjs scripts/test-acp-features.ts",
+    "smoke:acp": "node scripts/run-ts.mjs scripts/smoke-acp.mjs",
     "audit": "yarn npm audit --environment production --recursive && yarn npm audit --severity high --all --recursive",
     "check": "yarn typecheck && yarn lint && yarn format:check && yarn security-check && yarn test && yarn audit"
   },
@@ -77,11 +75,11 @@
   "dependencies": {
     "@mixmark-io/domino": "^2.2.0",
     "turndown": "^7.2.5",
-    "turndown-plugin-gfm": "^1.0.2",
-    "undici": "^8.12.4"
+    "turndown-plugin-gfm": "^1.0.2"
   },
   "resolutions": {
-    "undici": "8.12.4",
-    "minimatch": "11.0.3"
+    "cross-spawn": "7.1.2",
+    "minimatch": "11.0.11",
+    "ws": "8.23.1"
   }
 }

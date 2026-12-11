@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-11
+
+### Added
+
+- **Official Antigravity ACP (`agy acp`) transport:** All model inference, authentication, model discovery, and quota reporting now route strictly through the official Antigravity CLI (`agy acp --stdio`, `agy models`, `agy usage`, `agy acp --login`), eliminating third-party OAuth and direct consumer `cloudcode-pa` requests (#154).
+- **Native Pi tool execution bridge (`PiMcpToolBridge`):** Exposes Pi's active coding, URL, and custom extension tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `read_url_content`, etc.) to `agy acp` over a per-session bearer-authenticated loopback (`127.0.0.1`) HTTP MCP server, suspending MCP tool calls so Pi executes and renders every tool natively with Pi's diffs, hooks, and permissions.
+- **Native thinking & session lifecycle integration:** Syncs Pi's thinking level (`Shift+Tab`) to `agy acp` `thought_level`, streams `agent_thought_chunk` into Pi's collapsible thinking blocks, forwards Pi's registered MCP servers to `agy acp`, persists ACP session IDs for `/resume` via `session/load`, and persists discovered model catalogs via `context.publish()`.
+- **ACP management & native command forwarding (`/antigravity.acp`):** Inspect status, switch execution/permission modes (`default`, `accept-edits`, `auto`, `plan`), toggle `auto-approve`, list native Antigravity commands & skills (`/antigravity.acp commands`), forward native Antigravity slash commands (`/antigravity.acp run /<command> [args]`), reset sessions, or launch `agy acp --login`.
+- **ACP-backed tools & warm helper session:** Rebuilt `/antigravity.search` / `google_search` and `/antigravity.image` / `generate_image` on top of a least-privilege warm helper `agy acp` session (reused for prompt caching with 5-minute idle cleanup, while main Antigravity chats use `agy`'s built-in `search_web` and `image-generator` directly to avoid nested session overhead). Rebuilt `/antigravity.fetch` / `read_url_content` as a direct, SSRF-guarded public HTTP-to-Markdown reader with zero Google API calls, and wired `/antigravity.credits` directly to `useG1Credits` in official `~/.gemini/antigravity-cli/settings.json`.
+- **ACP configuration & smoke test:** Added `ANTIGRAVITY_ACP_BIN`, `ANTIGRAVITY_ACP_MODE`, `ANTIGRAVITY_ACP_AUTO_APPROVE`, `ANTIGRAVITY_ACP_SANDBOX`, `ANTIGRAVITY_ACP_ADD_DIRS`, unit tests (`test-acp-protocol.ts`, `test-acp-stream.ts`, `test-acp-features.ts`), and `yarn smoke:acp`.
+
+### Changed
+
+- **Breaking — strict ACP-only architecture:** Removed the legacy third-party OAuth PKCE client, multi-account token store (`/antigravity.accounts`), and direct `cloudcode-pa` / `businessaicode` HTTP client code. Requires the official `agy` CLI installed and signed in (`agy login` or `/login antigravity`).
+- **Dependencies & security:** Removed unused runtime dependency `undici` and updated transitive devDependency resolutions (`cross-spawn` `7.1.2`, `minimatch` `11.0.11`, `ws` `8.23.1`) to clear audit advisories.
+
 ## [0.16.0] - 2026-11-27
 
 ### Added

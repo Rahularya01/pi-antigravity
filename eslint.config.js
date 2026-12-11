@@ -8,9 +8,10 @@ export default tseslint.config(
     ignores: [
       "node_modules/**",
       "scripts/**/*",
-      "!scripts/test-web-fetch.ts",
-      "!scripts/test-reader-foundations.ts",
-      "!scripts/smoke-fetch-policy.ts",
+      "!scripts/test-acp-protocol.ts",
+      "!scripts/test-acp-stream.ts",
+      "!scripts/test-acp-features.ts",
+      "!scripts/test-provider-registration.ts",
       "dist/**",
       "eslint.config.js",
     ],
