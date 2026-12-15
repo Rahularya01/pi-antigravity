@@ -24,6 +24,7 @@ import {
   discoverAcpModels,
   executeAcpSearch,
   executeSafeWebFetch,
+  extractPiTools,
   fetchAcpUsage,
   formatAcpModelsList,
   generateAcpImage,
@@ -136,6 +137,10 @@ function registerCompatApiProvider(streamHandler: StreamHandler): void {
 
 export default function (pi: ExtensionAPI): void {
   const acpManager = new AcpSessionManager();
+  const helperAcpManager = new AcpSessionManager({ enablePiToolsBridge: false });
+  let helperBusy = false;
+  let sessionLifecycleActive = false;
+  let inMainTurn = false;
   let persistedAcpSessionId: string | undefined;
 
   if (typeof pi.getMcpServers === "function") {
@@ -152,17 +157,72 @@ export default function (pi: ExtensionAPI): void {
     });
   }
 
-  const streamAcpOnly: StreamHandler = (model, context, options) =>
-    streamAntigravityAcp(model, context, options, acpManager, {
+  const isOutOfBandHelperCall = (context: Context): boolean => {
+    if (!sessionLifecycleActive) return false;
+    if (!inMainTurn) return true;
+    const activeTools = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : undefined;
+    const sessionHasTools = Array.isArray(activeTools) && activeTools.length > 0;
+    const callHasTools = extractPiTools(context).length > 0;
+    if (sessionHasTools && !callHasTools) return true;
+    const activeTurn = acpManager.getActiveTurn();
+    if (activeTurn) {
+      const messages = context.messages ?? [];
+      const matchesSuspended =
+        activeTurn.suspendedCalls.size > 0 &&
+        messages.some(
+          (m) => m.role === "toolResult" && activeTurn.suspendedCalls.has(m.toolCallId),
+        );
+      if (!matchesSuspended && !callHasTools) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const streamAcpOnly: StreamHandler = (model, context, options) => {
+    if (isOutOfBandHelperCall(context)) {
+      const cwd = acpManager.ui.context?.cwd;
+      const helperOptions: AntigravityStreamOptions = options?.reasoning
+        ? options
+        : { ...options, reasoning: "low" };
+      if (!helperBusy) {
+        helperBusy = true;
+        const s = streamAntigravityAcp(model, context, helperOptions, helperAcpManager, {
+          forceFreshSession: true,
+          cwd,
+        });
+        void s
+          .result()
+          .catch(() => {})
+          .finally(() => {
+            helperBusy = false;
+          });
+        return s;
+      }
+      const oneShot = new AcpSessionManager({ enablePiToolsBridge: false });
+      const s = streamAntigravityAcp(model, context, helperOptions, oneShot, { cwd });
+      void s
+        .result()
+        .catch(() => {})
+        .finally(() => {
+          void oneShot.shutdown();
+        });
+      return s;
+    }
+
+    return streamAntigravityAcp(model, context, options, acpManager, {
       resumeSessionId: persistedAcpSessionId,
       cwd: acpManager.ui.context?.cwd,
     });
+  };
 
   registerCompatApiProvider(streamAcpOnly);
 
   // Refresh the catalog from `agy models` on session start so newly enabled models
   // are available in both interactive and headless print modes.
   pi.on("session_start", async (_event, ctx) => {
+    sessionLifecycleActive = true;
+    inMainTurn = false;
     acpManager.ui.setContext(ctx);
     persistedAcpSessionId = findPersistedAcpSessionId(ctx);
     if (process.env.PI_OFFLINE !== undefined) return;
@@ -177,7 +237,20 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.on("before_agent_start", (_event, ctx) => {
+    sessionLifecycleActive = true;
     acpManager.ui.setContext(ctx);
+  });
+
+  pi.on("turn_start", () => {
+    inMainTurn = true;
+  });
+
+  pi.on("turn_end", () => {
+    inMainTurn = false;
+  });
+
+  pi.on("agent_end", () => {
+    inMainTurn = false;
   });
 
   pi.on("model_select", async (event, ctx) => {
@@ -224,8 +297,11 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async () => {
+    sessionLifecycleActive = false;
+    inMainTurn = false;
     persistedAcpSessionId = undefined;
     await acpManager.shutdown();
+    await helperAcpManager.shutdown();
     await shutdownScopedAcpHelper();
   });
 

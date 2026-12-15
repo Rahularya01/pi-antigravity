@@ -40,7 +40,7 @@ const MAX_HANDOFF_CHARS = 12_000;
 const MAX_HANDOFF_MSG_CHARS = 1_500;
 const TOOL_BATCH_COALESCE_MS = 35;
 
-function extractPiTools(context: Context): Tool[] {
+export function extractPiTools(context: Context): Tool[] {
   const getCurrentTools = (piAi as { getCurrentTools?: (messages: unknown) => Tool[] })
     .getCurrentTools;
   if (typeof getCurrentTools === "function") {
@@ -198,7 +198,7 @@ export function streamAntigravityAcp(
   context: Context,
   options: AntigravityStreamOptions | undefined,
   manager: AcpSessionManager,
-  extra?: { resumeSessionId?: string; cwd?: string },
+  extra?: { resumeSessionId?: string; forceFreshSession?: boolean; cwd?: string },
 ): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
 
@@ -452,8 +452,11 @@ export function streamAntigravityAcp(
         throw new Error("Antigravity ACP requires a user message to send.");
       }
 
-      // If history shrank or branched relative to what ACP has seen, reset ACP session.
-      if (manager.syncedTurnCount > 0 && userTurnCount <= manager.syncedTurnCount) {
+      // If a fresh session was requested or history shrank/branched, reset ACP session.
+      if (
+        extra?.forceFreshSession ||
+        (manager.syncedTurnCount > 0 && userTurnCount <= manager.syncedTurnCount)
+      ) {
         await manager.resetSession();
       }
 
@@ -464,7 +467,7 @@ export function streamAntigravityAcp(
       const piTools = extractPiTools(context);
       const ensured = await manager.ensureSession({
         cwd: extra?.cwd,
-        resumeSessionId: extra?.resumeSessionId,
+        resumeSessionId: extra?.forceFreshSession ? undefined : extra?.resumeSessionId,
         piTools,
         signal: options?.signal,
       });
@@ -520,8 +523,8 @@ export function streamAntigravityAcp(
           batchTimer = undefined;
         }
         unsubUpdates();
-        manager.mcpBridge.setToolCallHandler(undefined);
         if (manager.getActiveTurn() === controller) {
+          manager.mcpBridge.setToolCallHandler(undefined);
           manager.setActiveTurn(undefined);
         }
       };

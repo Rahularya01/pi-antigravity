@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Api, AssistantMessageEventStream, Context, Model } from "@earendil-works/pi-ai";
 import { ACP_AUTH_SENTINEL } from "../src/acp/index.js";
 import registerImage from "../src/features/generate-image.js";
 import registerSearch from "../src/features/google-search.js";
 import registerFetch from "../src/features/read-url-content.js";
 import register from "../src/index.js";
+import { ANTIGRAVITY_API } from "../src/types/types.js";
 
 type RegisteredConfig = {
   apiKey?: string;
   oauth?: { isSubscription?: boolean };
+  streamSimple?: (model: Model<Api>, context: Context) => AssistantMessageEventStream;
 };
 
 let registered: { id: string; config: RegisteredConfig } | undefined;
@@ -119,3 +125,175 @@ try {
 console.log(
   "provider registration: background interactive refresh and awaited headless refresh passed",
 );
+
+// Out-of-band helper calls (e.g. post-turn classifiers during agent_end) run on an
+// isolated helper ACP session without overwriting the main chat's persisted ACP session.
+{
+  const dir = mkdtempSync(join(tmpdir(), "pi-agy-reg-"));
+  const fakeAgy = join(dir, "fake-agy.mjs");
+  writeFileSync(
+    fakeAgy,
+    `#!/usr/bin/env node
+let buf = "";
+let seq = 0;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  const lines = buf.split("\\n");
+  buf = lines.pop() || "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+    } else if (msg.method === "session/new") {
+      seq += 1;
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "reg-s-" + process.pid + "-" + seq, configOptions: [] } });
+    } else if (msg.method === "session/close" || msg.method === "session/set_model") {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/prompt") {
+      const text = (msg.params.prompt || []).map((b) => b.text || "").join("|");
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: msg.params.sessionId + ":" + text } } },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+`,
+  );
+  chmodSync(fakeAgy, 0o755);
+
+  const prevBin = process.env.ANTIGRAVITY_ACP_BIN;
+  const prevOffline = process.env.PI_OFFLINE;
+  process.env.ANTIGRAVITY_ACP_BIN = fakeAgy;
+  process.env.PI_OFFLINE = "1";
+
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const appended: Array<{ customType: string; data: unknown }> = [];
+  let provConfig: RegisteredConfig | undefined;
+
+  const isolatedPi = new Proxy(
+    {},
+    {
+      get(_t, prop) {
+        if (prop === "on") {
+          return (ev: string, fn: (...args: unknown[]) => unknown) => {
+            handlers.set(ev, fn);
+          };
+        }
+        if (prop === "registerProvider") {
+          return (_id: string, cfg: RegisteredConfig) => {
+            provConfig = cfg;
+          };
+        }
+        if (prop === "appendEntry") {
+          return (customType: string, data: unknown) => {
+            appended.push({ customType, data });
+          };
+        }
+        if (prop === "getActiveTools") {
+          return () => ["read", "bash"];
+        }
+        return () => undefined;
+      },
+    },
+  ) as Parameters<typeof register>[0];
+
+  register(isolatedPi);
+  const model: Model<Api> = {
+    id: "gemini-4-carbon",
+    name: "Gemini 4 Carbon",
+    api: ANTIGRAVITY_API,
+    provider: "antigravity",
+    baseUrl: "https://antigravity.google",
+    reasoning: true,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 1048576,
+    maxTokens: 65536,
+  };
+
+  try {
+    await handlers.get("session_start")?.({}, { cwd: dir, hasUI: false, sessionManager: { getEntries: () => appended.map((e) => ({ type: "custom", ...e })) } });
+
+    const sampleTools = [
+      { name: "read", description: "read file", parameters: { type: "object", properties: {} } },
+    ] as unknown as NonNullable<Parameters<NonNullable<RegisteredConfig["streamSimple"]>>[1]["tools"]>;
+
+    handlers.get("turn_start")?.({});
+    // Tool-free background helper (e.g. pi-session-namer) firing during turn_start must be isolated
+    const namerRes = await provConfig!.streamSimple!(model, {
+      messages: [{ role: "user", content: "Generate a short kebab-case session name", timestamp: 0 }],
+    }).result();
+    assert.equal(
+      appended.length,
+      0,
+      "tool-free helper call during turn_start must not persist antigravity-acp-session",
+    );
+
+    const systemToolsMsg = {
+      role: "system",
+      content: "",
+      toolsAdded: sampleTools,
+      timestamp: 0,
+    } as unknown as Parameters<NonNullable<RegisteredConfig["streamSimple"]>>[1]["messages"][number];
+
+    const main1 = await provConfig!.streamSimple!(model, {
+      messages: [systemToolsMsg, { role: "user", content: "main turn 1", timestamp: 1 }],
+    }).result();
+    handlers.get("turn_end")?.({});
+
+    assert.equal(appended.length, 1);
+    const mainSid = (appended[0].data as { sessionId: string }).sessionId;
+    assert.ok(
+      main1.content[0]?.type === "text" && main1.content[0].text.startsWith(`${mainSid}:`),
+    );
+    assert.ok(
+      namerRes.content[0]?.type === "text" && !namerRes.content[0].text.startsWith(`${mainSid}:`),
+      "tool-free helper during turn_start must use an isolated ACP session",
+    );
+
+    // Out-of-band classifier call during agent_end (outside turn_start..turn_end)
+    const helperRes = await provConfig!.streamSimple!(model, {
+      messages: [{ role: "user", content: "classify wait YES/NO", timestamp: 2 }],
+    }).result();
+    assert.equal(
+      appended.length,
+      1,
+      "out-of-band helper call must not append or overwrite antigravity-acp-session",
+    );
+    assert.ok(
+      helperRes.content[0]?.type === "text" && !helperRes.content[0].text.startsWith(`${mainSid}:`),
+      "helper call must use an isolated ACP session",
+    );
+
+    // Main turn 2 still reuses the intact main ACP session when tools are
+    // declared in a system transcript message instead of context.tools (Pi's runtime format).
+    handlers.get("turn_start")?.({});
+    const main2 = await provConfig!.streamSimple!(model, {
+      messages: [
+        systemToolsMsg,
+        { role: "user", content: "main turn 1", timestamp: 1 },
+        main1,
+        { role: "user", content: "main turn 2", timestamp: 3 },
+      ],
+    }).result();
+    handlers.get("turn_end")?.({});
+    assert.equal(appended.length, 1);
+    assert.ok(
+      main2.content[0]?.type === "text" && main2.content[0].text.startsWith(`${mainSid}:`),
+      `expected main turn 2 to stay on ${mainSid}, got ${JSON.stringify(main2.content)}`,
+    );
+  } finally {
+    await handlers.get("session_shutdown")?.({});
+    if (prevBin === undefined) delete process.env.ANTIGRAVITY_ACP_BIN;
+    else process.env.ANTIGRAVITY_ACP_BIN = prevBin;
+    if (prevOffline === undefined) delete process.env.PI_OFFLINE;
+    else process.env.PI_OFFLINE = prevOffline;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+console.log("provider registration: out-of-band helper call isolation passed");

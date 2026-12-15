@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **ACP out-of-band helper isolation:** Route background extension calls (such as session namers or post-turn classifiers that run outside a main turn or without tools while active tools are enabled) onto an isolated tool-bridge-free ACP session, and guard turn cleanup so a stale turn only clears the Pi tool bridge handler when it still owns the active turn.
+
 ## [0.17.0] - 2026-12-11
 
 ### Added
