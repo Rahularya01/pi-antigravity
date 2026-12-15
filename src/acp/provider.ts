@@ -27,7 +27,11 @@ import type { AntigravityStreamOptions } from "../types/types.js";
 import { redactSecrets } from "../utils/security.js";
 import { cleanText } from "../utils/text.js";
 import { isRecord, sanitizeText } from "../utils/util.js";
-import type { IncomingPiToolCall, McpToolCallResult } from "./mcp-bridge.js";
+import {
+  filterPiToolsForAcpBridge,
+  type IncomingPiToolCall,
+  type McpToolCallResult,
+} from "./mcp-bridge.js";
 import type { AcpPromptBlock, AcpPromptUsage, AcpSessionUpdate } from "./protocol.js";
 import {
   isInternalPiMcpToolCall,
@@ -105,17 +109,23 @@ function piToolResultToMcpResult(msg: ToolResultMessage): McpToolCallResult {
   return { content, isError: msg.isError };
 }
 
-function collectTrailingToolResults(messages: readonly Message[]): ToolResultMessage[] {
-  const results: ToolResultMessage[] = [];
+function collectTrailingTurnContinuation(messages: readonly Message[]): {
+  toolResults: ToolResultMessage[];
+  steeringMessages: Message[];
+} {
+  const steeringMessages: Message[] = [];
+  const toolResults: ToolResultMessage[] = [];
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
-    if (msg.role === "toolResult") {
-      results.unshift(msg);
-      continue;
+    if (msg.role === "assistant") break;
+    if (msg.role === "user") {
+      steeringMessages.unshift(msg);
+    } else if (msg.role === "toolResult") {
+      toolResults.unshift(msg);
     }
-    break;
+    // Ignore `role === "system"` tool-state declarations inserted mid-turn by Pi.
   }
-  return results;
+  return { toolResults, steeringMessages };
 }
 
 /**
@@ -380,10 +390,12 @@ export function streamAntigravityAcp(
     try {
       const messages = context.messages ?? [];
       const userTurnCount = messages.filter((m) => m.role === "user").length;
-      const trailingToolResults = collectTrailingToolResults(messages);
+      const { toolResults: trailingToolResults, steeringMessages } =
+        collectTrailingTurnContinuation(messages);
       const existingTurn = manager.getActiveTurn();
 
-      // Case 1: Resuming an active ACP prompt turn after Pi natively executed tool call(s).
+      // Case 1: Resuming an active ACP prompt turn after Pi natively executed tool call(s)
+      // (including when the user or an extension queued steering message(s) after toolResult).
       if (existingTurn && trailingToolResults.length > 0) {
         const matched: Array<{ pending: IncomingPiToolCall; msg: ToolResultMessage }> = [];
         for (const msg of trailingToolResults) {
@@ -394,6 +406,10 @@ export function streamAntigravityAcp(
         }
 
         if (matched.length > 0) {
+          const refreshedTools = filterPiToolsForAcpBridge(extractPiTools(context));
+          if (refreshedTools.length > 0) {
+            manager.mcpBridge.setTools(refreshedTools);
+          }
           setLastEndpoint("acp://agy");
           manager.setActiveTurnSignal(options?.signal);
           manager.ui.beginTurn();
@@ -426,9 +442,22 @@ export function streamAntigravityAcp(
           // Attach sink BEFORE resolving suspended MCP calls so no output chunks are missed.
           existingTurn.attachSink(sink);
 
-          for (const { pending, msg } of matched) {
+          const steeringText = steeringMessages
+            .map((m) => extractMessageText(m))
+            .filter(Boolean)
+            .join("\n\n");
+
+          for (let idx = 0; idx < matched.length; idx++) {
+            const { pending, msg } = matched[idx];
             existingTurn.suspendedCalls.delete(msg.toolCallId);
-            pending.resolve(piToolResultToMcpResult(msg));
+            const mcpRes = piToolResultToMcpResult(msg);
+            if (steeringText && idx === matched.length - 1) {
+              mcpRes.content.push({
+                type: "text",
+                text: `\n\n<user_steering_message>\nThe user queued a follow-up message while tools were running:\n${sanitizeText(steeringText)}\n</user_steering_message>`,
+              });
+            }
+            pending.resolve(mcpRes);
           }
 
           await waitPromise;
@@ -436,10 +465,11 @@ export function streamAntigravityAcp(
         }
       }
 
-      // Case 2: Fresh user turn (cancel any stale suspended turn first).
+      // Case 2: Fresh user turn (cancel any stale suspended turn and await settlement).
       if (existingTurn) {
         manager.cancelActiveTurn("Superseded by new user turn");
       }
+      await manager.waitForCancellation();
 
       let lastUserIndex = -1;
       for (let i = messages.length - 1; i >= 0; i--) {
@@ -450,6 +480,22 @@ export function streamAntigravityAcp(
       }
       if (lastUserIndex < 0) {
         throw new Error("Antigravity ACP requires a user message to send.");
+      }
+
+      let firstTrailingUserIndex = lastUserIndex;
+      while (firstTrailingUserIndex > 0) {
+        const prev = messages[firstTrailingUserIndex - 1];
+        if (prev.role === "user" || prev.role === "system") {
+          firstTrailingUserIndex--;
+          continue;
+        }
+        break;
+      }
+      while (
+        firstTrailingUserIndex < lastUserIndex &&
+        messages[firstTrailingUserIndex].role !== "user"
+      ) {
+        firstTrailingUserIndex++;
       }
 
       // If history shrank or branched relative to what ACP has seen, reset ACP session.
@@ -478,12 +524,17 @@ export function streamAntigravityAcp(
       });
       setLastResolvedRuntimeModel(resolvedModel);
 
-      const promptBlocks = userMessageToPromptBlocks(messages[lastUserIndex]);
+      const promptBlocks: AcpPromptBlock[] = [];
+      for (let i = firstTrailingUserIndex; i <= lastUserIndex; i++) {
+        if (messages[i].role === "user") {
+          promptBlocks.push(...userMessageToPromptBlocks(messages[i]));
+        }
+      }
       if (promptBlocks.length === 0) {
         promptBlocks.push({ type: "text", text: "" });
       }
-      if (ensured.isFresh && lastUserIndex > 0) {
-        const handoff = buildPriorContextHandoff(messages, lastUserIndex);
+      if (ensured.isFresh && firstTrailingUserIndex > 0) {
+        const handoff = buildPriorContextHandoff(messages, firstTrailingUserIndex);
         if (handoff) {
           promptBlocks.unshift({ type: "text", text: handoff });
         }
@@ -648,7 +699,11 @@ export function streamAntigravityAcp(
 
       if (options?.signal) {
         onAbort = () => {
-          controller.cancel("Antigravity ACP request aborted");
+          if (manager.getActiveTurn() === controller) {
+            manager.cancelActiveTurn("Antigravity ACP request aborted");
+          } else {
+            controller.cancel("Antigravity ACP request aborted");
+          }
           finishWithError(new Error("Antigravity ACP request aborted"), true);
         };
         if (options.signal.aborted) {
@@ -659,8 +714,23 @@ export function streamAntigravityAcp(
       }
 
       // Launch the ACP prompt in the background; it stays alive across Pi tool turns.
-      void client
-        .prompt({ sessionId, prompt: promptBlocks })
+      // Retry briefly if `agy acp` is still draining a prior cancellation.
+      const runPromptWithCancelRetry = async () => {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            return await client.prompt({ sessionId, prompt: promptBlocks });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!cancelled && attempt < 6 && /running prompt is being cancelled/i.test(msg)) {
+              await new Promise((r) => setTimeout(r, 350));
+              continue;
+            }
+            throw err;
+          }
+        }
+      };
+
+      const promptPromise = runPromptWithCancelRetry()
         .then((result) => {
           cleanupTurn();
           if (currentSink) {
@@ -679,6 +749,7 @@ export function streamAntigravityAcp(
             completedError = { error, aborted };
           }
         });
+      controller.settledPromise = promptPromise;
 
       await waitPromise;
     } catch (error) {

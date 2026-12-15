@@ -346,7 +346,7 @@ process.stdin.on("data", (chunk) => {
           params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Need to read package.json via Pi tool." } } },
         });
         const callRes = await callPiMcp("tools/call", { name: "read", arguments: { path: "package.json" } }, 2);
-        const toolText = callRes.result?.content?.[0]?.text || "";
+        const toolText = (callRes.result?.content || []).map((c) => c.text || "").join("");
         send({
           jsonrpc: "2.0", method: "session/update",
           params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Got file contents from Pi." } } },
@@ -449,8 +449,186 @@ try {
   assert.ok(finalText && finalText.type === "text");
   assert.equal(finalText.text, 'hasRead=true;content={"version":"0.16.0"}');
   assert.equal(bridgeManager.getSnapshot().piToolsBridged, 1);
+
+  // Turn 3: mid-turn steering message appended right after `toolResult` resumes
+  // the active ACP turn and delivers steering text without cancelling (#175).
+  const steerTurn1Ctx: Context = {
+    tools: piTools,
+    messages: [
+      ...turn2Ctx.messages,
+      turn2Res,
+      { role: "user", content: "Read again with steering", timestamp: 3 },
+    ],
+  };
+  const steerTurn1Res = await streamAntigravityAcp(
+    mockModel,
+    steerTurn1Ctx,
+    undefined,
+    bridgeManager,
+  ).result();
+  const steerTc = steerTurn1Res.content.find((b) => b.type === "toolCall");
+  assert.ok(steerTc && steerTc.type === "toolCall");
+
+  const steerTurn2Res = await streamAntigravityAcp(
+    mockModel,
+    {
+      tools: piTools,
+      messages: [
+        ...steerTurn1Ctx.messages,
+        steerTurn1Res,
+        {
+          role: "toolResult",
+          toolCallId: steerTc.id,
+          toolName: "read",
+          content: [{ type: "text", text: "file-body" }],
+          isError: false,
+          timestamp: 4,
+        },
+        { role: "user", content: "Focus on dependencies only", timestamp: 5 },
+      ],
+    },
+    undefined,
+    bridgeManager,
+  ).result();
+  assert.equal(steerTurn2Res.stopReason, "stop");
+  const steerFinalText = steerTurn2Res.content.find((b) => b.type === "text");
+  assert.ok(steerFinalText && steerFinalText.type === "text");
+  assert.ok(steerFinalText.text.includes("file-body"));
+  assert.ok(steerFinalText.text.includes("<user_steering_message>"));
+  assert.ok(steerFinalText.text.includes("Focus on dependencies only"));
 } finally {
   await bridgeManager.shutdown();
+}
+
+// 6. Consecutive trailing user messages & transient cancellation retry (#175)
+const CANCEL_RETRY_AND_MULTI_USER_SERVER = `
+let buf = "";
+let cancelRetryCount = 0;
+let cancelling = false;
+let pendingPromptId = null;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  const lines = buf.split("\\n");
+  buf = lines.pop() || "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+    } else if (msg.method === "session/new") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "cancel-s1", configOptions: [] } });
+    } else if (msg.method === "session/close" || msg.method === "session/set_model") {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/cancel") {
+      cancelling = true;
+      const idToFinish = pendingPromptId;
+      pendingPromptId = null;
+      setTimeout(() => {
+        if (idToFinish !== null) {
+          send({ jsonrpc: "2.0", id: idToFinish, result: { stopReason: "cancelled" } });
+        }
+        setTimeout(() => {
+          cancelling = false;
+        }, 120);
+      }, 60);
+    } else if (msg.method === "session/prompt") {
+      const text = (msg.params.prompt || []).map((p) => p.text || "").join(" | ");
+      if (text.includes("HOLD_OPEN")) {
+        pendingPromptId = msg.id;
+        continue;
+      }
+      if (cancelling || cancelRetryCount < 1 && text.includes("AFTER_CANCEL")) {
+        cancelRetryCount += 1;
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: {
+            code: -32000,
+            message: "Can't add this prompt to session cancel-s1: the running prompt is being cancelled; wait for it to finish, then send this prompt again",
+          },
+        });
+        continue;
+      }
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "echo:" + text } },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+`;
+
+const cancelRetryManager = new AcpSessionManager({
+  clientOptions: { binary: process.execPath, args: ["-e", CANCEL_RETRY_AND_MULTI_USER_SERVER] },
+});
+try {
+  // Multiple consecutive trailing user messages are all forwarded together.
+  const multiRes = await streamAntigravityAcp(
+    mockModel,
+    {
+      messages: [
+        { role: "user", content: "First queued note", timestamp: 1 },
+        { role: "user", content: "Second queued note", timestamp: 2 },
+      ],
+    },
+    undefined,
+    cancelRetryManager,
+  ).result();
+  assert.equal(multiRes.stopReason, "stop");
+  assert.equal(
+    multiRes.content[0]?.type === "text" ? multiRes.content[0].text : "",
+    "echo:First queued note | Second queued note",
+  );
+
+  // Start a turn that stays open, abort it, then immediately send the next turn:
+  // awaits cancellation and retries transient "running prompt is being cancelled".
+  const holdAc = new AbortController();
+  const holdStream = streamAntigravityAcp(
+    mockModel,
+    {
+      messages: [
+        { role: "user", content: "First queued note", timestamp: 1 },
+        { role: "user", content: "Second queued note", timestamp: 2 },
+        multiRes,
+        { role: "user", content: "HOLD_OPEN", timestamp: 3 },
+      ],
+    },
+    { signal: holdAc.signal },
+    cancelRetryManager,
+  );
+  setTimeout(() => holdAc.abort(), 40);
+  const holdRes = await holdStream.result();
+  assert.equal(holdRes.stopReason, "aborted");
+
+  const nextRes = await streamAntigravityAcp(
+    mockModel,
+    {
+      messages: [
+        { role: "user", content: "First queued note", timestamp: 1 },
+        { role: "user", content: "Second queued note", timestamp: 2 },
+        multiRes,
+        { role: "user", content: "HOLD_OPEN", timestamp: 3 },
+        holdRes,
+        { role: "user", content: "AFTER_CANCEL", timestamp: 4 },
+      ],
+    },
+    undefined,
+    cancelRetryManager,
+  ).result();
+  assert.equal(nextRes.stopReason, "stop");
+  assert.equal(
+    nextRes.content[0]?.type === "text" ? nextRes.content[0].text : "",
+    "echo:AFTER_CANCEL",
+  );
+} finally {
+  await cancelRetryManager.shutdown();
 }
 
 console.log("acp stream, ui bridge & Pi MCP tool loop tests: passed");
