@@ -48,6 +48,8 @@ export type AcpSessionSnapshot = {
 export type ActiveAcpTurnController = {
   sessionId: string;
   suspendedCalls: Map<string, IncomingPiToolCall>;
+  toolRounds: number;
+  lastContextUsed?: number;
   cancel: (reason?: string) => void;
   attachSink: (sink: ActiveAcpTurnSink) => void;
   detachSink: () => void;
@@ -222,6 +224,7 @@ export class AcpSessionManager {
   private currentThoughtLevel?: string;
   private tierName?: string;
   private syncedUserTurns = 0;
+  private lastKnownContextUsed: number | undefined;
   private activeTurnAbortSignal?: AbortSignal;
   private activeTurn?: ActiveAcpTurnController;
   private unsubscribeUpdates?: () => void;
@@ -270,6 +273,14 @@ export class AcpSessionManager {
       turn.cancel(reason);
     }
     this.mcpBridge.rejectAllPending(new Error(reason || "Antigravity ACP turn cancelled"));
+  }
+
+  get lastContextUsed(): number | undefined {
+    return this.lastKnownContextUsed;
+  }
+
+  setLastContextUsed(used: number | undefined): void {
+    this.lastKnownContextUsed = used;
   }
 
   get isAutoApprove(): boolean {
@@ -508,6 +519,7 @@ export class AcpSessionManager {
     this.sessionCwd = undefined;
     this.bridgedToolsSignature = "";
     this.syncedUserTurns = 0;
+    this.lastKnownContextUsed = undefined;
     this.currentModelId = undefined;
     this.currentThoughtLevel = undefined;
     if (oldSessionId && this.client?.isAlive) {
@@ -525,6 +537,7 @@ export class AcpSessionManager {
     this.sessionCwd = undefined;
     this.bridgedToolsSignature = "";
     this.syncedUserTurns = 0;
+    this.lastKnownContextUsed = undefined;
     this.currentModelId = undefined;
     this.currentThoughtLevel = undefined;
     this.unsubscribeUpdates?.();

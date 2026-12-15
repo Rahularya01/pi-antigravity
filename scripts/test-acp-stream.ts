@@ -355,9 +355,16 @@ process.stdin.on("data", (chunk) => {
           jsonrpc: "2.0", method: "session/update",
           params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hasRead=" + hasRead + ";content=" + toolText } } },
         });
+        const promptText = (msg.params.prompt || []).map((p) => p.text || "").join("\\n");
+        if (!promptText.includes("NO_USAGE_UPDATE")) {
+          send({
+            jsonrpc: "2.0", method: "session/update",
+            params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 280000, size: 1048576 } },
+          });
+        }
         send({
           jsonrpc: "2.0", id: msg.id,
-          result: { stopReason: "end_turn", usage: { inputTokens: 50, outputTokens: 20, thoughtTokens: 15, totalTokens: 85 } },
+          result: { stopReason: "end_turn", usage: { inputTokens: 136000, cachedReadTokens: 3400000, outputTokens: 20000, thoughtTokens: 320000, totalTokens: 3876000 } },
         });
       })().catch((err) => {
         send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: String(err) } });
@@ -409,6 +416,11 @@ assert.deepEqual(
   "google_search and generate_image are omitted from ACP bridge to avoid nested ACP sessions",
 );
 
+const pricedModel: Model<Api> = {
+  ...mockModel,
+  cost: { input: 2, output: 12, cacheRead: 0.2, cacheWrite: 0 },
+};
+
 const bridgeManager = new AcpSessionManager({
   clientOptions: { binary: process.execPath, args: ["-e", MCP_TOOL_SERVER] },
 });
@@ -418,7 +430,7 @@ try {
     tools: piTools,
     messages: [{ role: "user", content: "Read package.json", timestamp: 1 }],
   };
-  const turn1Res = await streamAntigravityAcp(mockModel, turn1Ctx, undefined, bridgeManager).result();
+  const turn1Res = await streamAntigravityAcp(pricedModel, turn1Ctx, undefined, bridgeManager).result();
   assert.equal(turn1Res.stopReason, "toolUse");
   assert.equal(turn1Res.content[0]?.type, "thinking");
   const tc = turn1Res.content.find((b) => b.type === "toolCall");
@@ -442,15 +454,136 @@ try {
       },
     ],
   };
-  const turn2Res = await streamAntigravityAcp(mockModel, turn2Ctx, undefined, bridgeManager).result();
+  const turn2Res = await streamAntigravityAcp(pricedModel, turn2Ctx, undefined, bridgeManager).result();
   assert.equal(turn2Res.stopReason, "stop");
   assert.equal(turn2Res.content[0]?.type, "thinking");
   const finalText = turn2Res.content.find((b) => b.type === "text");
   assert.ok(finalText && finalText.type === "text");
   assert.equal(finalText.text, 'hasRead=true;content={"version":"0.16.0"}');
   assert.equal(bridgeManager.getSnapshot().piToolsBridged, 1);
+
+  // Cumulative multi-round usage is normalized to live `usage_update.used`,
+  // while raw per-turn counts still drive cost calculation.
+  assert.equal(turn2Res.usage.totalTokens, 280000);
+  assert.ok(turn2Res.usage.input + turn2Res.usage.cacheRead <= 280000);
+  assert.ok(
+    turn2Res.usage.cacheRead > turn2Res.usage.input * 10,
+    "proportional scaling preserves cache-read dominance",
+  );
+  const expectedRawCost = (136000 * 2 + 3400000 * 0.2 + 340000 * 12) / 1_000_000;
+  assert.ok(
+    Math.abs(turn2Res.usage.cost.total - expectedRawCost) < 1e-6,
+    `raw per-turn cost is preserved (got ${turn2Res.usage.cost.total}, expected ${expectedRawCost})`,
+  );
+
+  // Multi-round fallback when `usage_update` is omitted divides by total rounds.
+  const noUpdateTurn1Ctx: Context = {
+    tools: piTools,
+    messages: [
+      ...turn2Ctx.messages,
+      turn2Res,
+      { role: "user", content: "NO_USAGE_UPDATE read again", timestamp: 3 },
+    ],
+  };
+  const noUpdateTurn1Res = await streamAntigravityAcp(
+    pricedModel,
+    noUpdateTurn1Ctx,
+    undefined,
+    bridgeManager,
+  ).result();
+  const tc2 = noUpdateTurn1Res.content.find((b) => b.type === "toolCall");
+  assert.ok(tc2 && tc2.type === "toolCall");
+  const noUpdateTurn2Res = await streamAntigravityAcp(
+    pricedModel,
+    {
+      tools: piTools,
+      messages: [
+        ...noUpdateTurn1Ctx.messages,
+        noUpdateTurn1Res,
+        {
+          role: "toolResult",
+          toolCallId: tc2.id,
+          toolName: "read",
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+          timestamp: 4,
+        },
+      ],
+    },
+    undefined,
+    bridgeManager,
+  ).result();
+  assert.equal(noUpdateTurn2Res.usage.totalTokens, Math.round(3876000 / 2));
 } finally {
   await bridgeManager.shutdown();
+}
+
+// 6. Zero-Pi-round built-in tool turn (e.g. search_web) with cumulative usage > usage_update.used
+const BUILTIN_TOOL_USAGE_SERVER = `
+let buf = "";
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  const lines = buf.split("\\n");
+  buf = lines.pop() || "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+    } else if (msg.method === "session/new") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "builtin-s1", configOptions: [] } });
+    } else if (msg.method === "session/close" || msg.method === "session/set_model") {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/prompt") {
+      const sid = msg.params.sessionId;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 233540, size: 1048576 } },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Searched with built-in tools." } } },
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: "end_turn",
+          usage: {
+            inputTokens: 150000,
+            cachedReadTokens: 9600000,
+            outputTokens: 30000,
+            thoughtTokens: 60000,
+            totalTokens: 9840000,
+          },
+        },
+      });
+    }
+  }
+});
+`;
+
+const builtinUsageManager = new AcpSessionManager({
+  clientOptions: { binary: process.execPath, args: ["-e", BUILTIN_TOOL_USAGE_SERVER] },
+});
+try {
+  const builtinRes = await streamAntigravityAcp(
+    pricedModel,
+    { messages: [{ role: "user", content: "Search for docs", timestamp: 1 }] },
+    undefined,
+    builtinUsageManager,
+  ).result();
+  assert.equal(builtinRes.stopReason, "stop");
+  assert.equal(builtinRes.usage.totalTokens, 233540);
+  assert.ok(builtinRes.usage.input + builtinRes.usage.cacheRead <= 233540);
+  assert.ok(builtinRes.usage.cacheRead > 200000);
+  const expectedBuiltinCost = (150000 * 2 + 9600000 * 0.2 + 90000 * 12) / 1_000_000;
+  assert.ok(Math.abs(builtinRes.usage.cost.total - expectedBuiltinCost) < 1e-6);
+} finally {
+  await builtinUsageManager.shutdown();
 }
 
 console.log("acp stream, ui bridge & Pi MCP tool loop tests: passed");

@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **ACP context usage reporting:** Handle `usage_update` frames and normalize cumulative multi-round `session/prompt` token totals (including built-in tool rounds) to live context occupancy while preserving raw per-turn cost calculation (#178).
+
 ## [0.17.0] - 2026-12-11
 
 ### Added
