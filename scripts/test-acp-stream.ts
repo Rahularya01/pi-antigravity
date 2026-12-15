@@ -296,6 +296,57 @@ try {
   setTimeout(() => ac.abort(), 50);
   const res5 = await s5.result();
   assert.equal(res5.stopReason, "aborted");
+
+  // 4b. options.onPayload is awaited before ACP prompt dispatch and honors abort while waiting
+  let onPayloadCalls = 0;
+  let seenPayload: unknown = "unset";
+  const gatedRes = await streamAntigravityAcp(
+    mockModel,
+    {
+      messages: [
+        ...ctx5.messages,
+        res5,
+        { role: "user", content: "GATED_TURN", timestamp: 8 },
+      ],
+    },
+    {
+      onPayload: async (payload) => {
+        onPayloadCalls += 1;
+        seenPayload = payload;
+        await new Promise((r) => setTimeout(r, 15));
+      },
+    },
+    manager,
+  ).result();
+  assert.equal(gatedRes.stopReason, "stop");
+  assert.equal(onPayloadCalls, 1, "expected onPayload to run once before ACP prompt");
+  assert.equal(seenPayload, undefined, "expected ACP onPayload to pass undefined payload");
+
+  const abortController = new AbortController();
+  const abortedDuringHook = await streamAntigravityAcp(
+    mockModel,
+    {
+      messages: [
+        ...ctx5.messages,
+        res5,
+        { role: "user", content: "GATED_TURN", timestamp: 8 },
+        gatedRes,
+        { role: "user", content: "ABORTED_IN_HOOK", timestamp: 9 },
+      ],
+    },
+    {
+      signal: abortController.signal,
+      onPayload: async () => {
+        abortController.abort();
+      },
+    },
+    manager,
+  ).result();
+  assert.equal(
+    abortedDuringHook.stopReason,
+    "aborted",
+    "expected abort during onPayload wait to abort turn",
+  );
 } finally {
   await manager.shutdown();
 }

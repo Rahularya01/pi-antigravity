@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **ACP `onPayload` hook:** Await `options.onPayload(undefined, model)` before dispatching ACP prompts and abort cleanly if `options.signal` fires while waiting, allowing Pi extensions (`before_provider_request`) to observe or gate Antigravity ACP turns.
+
 ## [0.17.0] - 2026-12-11
 
 ### Added

@@ -378,6 +378,14 @@ export function streamAntigravityAcp(
     };
 
     try {
+      if (options?.onPayload) {
+        await options.onPayload(undefined, model);
+      }
+      if (options?.signal?.aborted) {
+        finishWithError(new Error("Antigravity ACP request aborted"), true);
+        return;
+      }
+
       const messages = context.messages ?? [];
       const userTurnCount = messages.filter((m) => m.role === "user").length;
       const trailingToolResults = collectTrailingToolResults(messages);
