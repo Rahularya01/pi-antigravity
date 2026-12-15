@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **ACP compaction reset and handoff limits:** Detect newer Pi `compaction` entries and in-place first-message rewrites so stale pre-compaction ACP sessions are reset instead of resumed, record turn sync state on dispatch, and raise `buildPriorContextHandoff` limits (`48k` total / `24k` per message) so compaction summaries are preserved intact.
+
 ## [0.17.0] - 2026-12-11
 
 ### Added

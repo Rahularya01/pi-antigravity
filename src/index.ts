@@ -74,20 +74,41 @@ function emitCommandOutput(
   else console.log(text);
 }
 
-function findPersistedAcpSessionId(ctx: ExtensionContext): string | undefined {
+export type PersistedAcpSession = {
+  sessionId: string;
+  firstMessageKey?: string;
+};
+
+export function inspectPersistedAcpSession(ctx: ExtensionContext | undefined): {
+  persisted?: PersistedAcpSession;
+  compactedSinceLastSession: boolean;
+} {
   const entries =
-    typeof ctx.sessionManager?.getEntries === "function" ? ctx.sessionManager.getEntries() : [];
+    typeof ctx?.sessionManager?.getEntries === "function" ? ctx.sessionManager.getEntries() : [];
+  let sawNewerCompaction = false;
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i] as { type?: string; customType?: string; data?: unknown };
+    // Never resume an older ACP session across a newer Pi compaction.
+    if (entry.type === "compaction") {
+      sawNewerCompaction = true;
+      continue;
+    }
     if (entry.type !== "custom" || entry.customType !== ACP_SESSION_ENTRY_TYPE) continue;
     if (!isRecord(entry.data)) continue;
     const sessionId = typeof entry.data.sessionId === "string" ? entry.data.sessionId : undefined;
     const cwd = typeof entry.data.cwd === "string" ? entry.data.cwd : undefined;
-    if (sessionId && (!cwd || !ctx.cwd || cwd === ctx.cwd)) {
-      return sessionId;
+    if (!sessionId || (cwd && ctx?.cwd && cwd !== ctx.cwd)) continue;
+    if (sawNewerCompaction) {
+      return { persisted: undefined, compactedSinceLastSession: true };
     }
+    const firstMessageKey =
+      typeof entry.data.firstMessageKey === "string" ? entry.data.firstMessageKey : undefined;
+    return {
+      persisted: { sessionId, firstMessageKey },
+      compactedSinceLastSession: false,
+    };
   }
-  return undefined;
+  return { persisted: undefined, compactedSinceLastSession: false };
 }
 
 const ACP_MARKER_CREDENTIALS: OAuthCredentials = {
@@ -136,27 +157,38 @@ function registerCompatApiProvider(streamHandler: StreamHandler): void {
 
 export default function (pi: ExtensionAPI): void {
   const acpManager = new AcpSessionManager();
-  let persistedAcpSessionId: string | undefined;
+  let persistedAcpSession: PersistedAcpSession | undefined;
 
   if (typeof pi.getMcpServers === "function") {
     acpManager.setMcpServersProvider(() => pi.getMcpServers());
   }
   if (typeof pi.appendEntry === "function") {
-    acpManager.setSessionPersistenceCallback((sessionId, cwd) => {
-      persistedAcpSessionId = sessionId;
+    acpManager.setSessionPersistenceCallback((sessionId, cwd, firstMessageKey) => {
+      persistedAcpSession = { sessionId, firstMessageKey };
       try {
-        pi.appendEntry(ACP_SESSION_ENTRY_TYPE, { sessionId, cwd });
+        pi.appendEntry(ACP_SESSION_ENTRY_TYPE, { sessionId, cwd, firstMessageKey });
       } catch {
         // Session persistence is best-effort (e.g. in-memory print mode).
       }
     });
   }
 
-  const streamAcpOnly: StreamHandler = (model, context, options) =>
-    streamAntigravityAcp(model, context, options, acpManager, {
-      resumeSessionId: persistedAcpSessionId,
-      cwd: acpManager.ui.context?.cwd,
+  const streamAcpOnly: StreamHandler = (model, context, options) => {
+    const liveCtx = acpManager.ui.context;
+    const hasLiveEntries = typeof liveCtx?.sessionManager?.getEntries === "function";
+    const inspected = hasLiveEntries
+      ? inspectPersistedAcpSession(liveCtx)
+      : { persisted: persistedAcpSession, compactedSinceLastSession: false };
+    if (hasLiveEntries) {
+      persistedAcpSession = inspected.persisted;
+    }
+    return streamAntigravityAcp(model, context, options, acpManager, {
+      resumeSessionId: inspected.persisted?.sessionId,
+      resumeFirstMessageKey: inspected.persisted?.firstMessageKey,
+      compactedSinceLastSession: inspected.compactedSinceLastSession,
+      cwd: liveCtx?.cwd,
     });
+  };
 
   registerCompatApiProvider(streamAcpOnly);
 
@@ -164,7 +196,7 @@ export default function (pi: ExtensionAPI): void {
   // are available in both interactive and headless print modes.
   pi.on("session_start", async (_event, ctx) => {
     acpManager.ui.setContext(ctx);
-    persistedAcpSessionId = findPersistedAcpSessionId(ctx);
+    persistedAcpSession = inspectPersistedAcpSession(ctx).persisted;
     if (process.env.PI_OFFLINE !== undefined) return;
     if (typeof ctx.modelRegistry?.refresh !== "function") return;
     try {
@@ -209,22 +241,22 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.on("session_before_switch", async () => {
-    persistedAcpSessionId = undefined;
+    persistedAcpSession = undefined;
     await acpManager.resetSession();
   });
 
   pi.on("session_before_fork", async () => {
-    persistedAcpSessionId = undefined;
+    persistedAcpSession = undefined;
     await acpManager.resetSession();
   });
 
   pi.on("session_tree", async () => {
-    persistedAcpSessionId = undefined;
+    persistedAcpSession = undefined;
     await acpManager.resetSession();
   });
 
   pi.on("session_shutdown", async () => {
-    persistedAcpSessionId = undefined;
+    persistedAcpSession = undefined;
     await acpManager.shutdown();
     await shutdownScopedAcpHelper();
   });
@@ -341,7 +373,7 @@ export default function (pi: ExtensionAPI): void {
         }
 
         if (sub === "reset") {
-          persistedAcpSessionId = undefined;
+          persistedAcpSession = undefined;
           await acpManager.resetSession();
           emitCommandOutput(
             ctx,
@@ -363,7 +395,7 @@ export default function (pi: ExtensionAPI): void {
           if (!snap.alive) {
             await acpManager.ensureSession({
               cwd: ctx.cwd,
-              resumeSessionId: persistedAcpSessionId,
+              resumeSessionId: persistedAcpSession?.sessionId,
             });
             snap = acpManager.getSnapshot();
           }
@@ -413,7 +445,7 @@ export default function (pi: ExtensionAPI): void {
           `serverAlive=${snap.alive}`,
           `agentVersion=${snap.agentVersion || "not-started"}`,
           `tier=${snap.tierName || "unknown"}`,
-          `sessionId=${snap.sessionId || persistedAcpSessionId || "none"}`,
+          `sessionId=${snap.sessionId || persistedAcpSession?.sessionId || "none"}`,
           `mode=${snap.mode}`,
           `autoApprove=${snap.autoApprove ? "enabled" : "disabled"}`,
           `piToolsBridged=${snap.piToolsBridged}`,
@@ -638,7 +670,7 @@ export default function (pi: ExtensionAPI): void {
         `runtimeCli=${acpSnap.binaryPath || "agy"}`,
         `acpServerAlive=${acpSnap.alive}`,
         `acpAgentVersion=${acpSnap.agentVersion || "not-started"}`,
-        `acpSessionId=${acpSnap.sessionId || persistedAcpSessionId || "none"}`,
+        `acpSessionId=${acpSnap.sessionId || persistedAcpSession?.sessionId || "none"}`,
         `acpMode=${acpSnap.mode}`,
         `acpAutoApprove=${acpSnap.autoApprove ? "enabled" : "disabled"}`,
         `piToolsBridged=${acpSnap.piToolsBridged}`,

@@ -8,6 +8,7 @@ import {
   isInternalPiMcpToolCall,
   streamAntigravityAcp,
 } from "../src/acp/index.js";
+import { inspectPersistedAcpSession } from "../src/index.js";
 import { ANTIGRAVITY_API } from "../src/types/types.js";
 
 // Inline mock ACP JSON-RPC stdio server executed via `node -e`.
@@ -296,9 +297,73 @@ try {
   setTimeout(() => ac.abort(), 50);
   const res5 = await s5.result();
   assert.equal(res5.stopReason, "aborted");
+
+  // 4b. In-place compaction rewrite (same or larger user turn count, changed first message)
+  // resets the ACP session and preserves a long compaction summary in handoff.
+  const prevSid = manager.getSnapshot().sessionId;
+  const longSummary = "COMPACTION_SUMMARY: " + "x".repeat(6000) + " TAIL_MARKER";
+  const compactedCtx: Context = {
+    messages: [
+      { role: "user", content: longSummary, timestamp: 10 },
+      { role: "user", content: "Continue after compaction", timestamp: 11 },
+    ],
+  };
+  const handoffText = buildPriorContextHandoff(compactedCtx.messages, 1);
+  assert.ok(
+    handoffText?.includes("TAIL_MARKER"),
+    "long compaction summary should not truncate at 1500 chars",
+  );
+
+  const compactedRes = await streamAntigravityAcp(mockModel, compactedCtx, undefined, manager).result();
+  assert.equal(compactedRes.stopReason, "stop");
+  assert.notEqual(
+    manager.getSnapshot().sessionId,
+    prevSid,
+    "in-place first-message rewrite should start a fresh ACP session",
+  );
 } finally {
   await manager.shutdown();
 }
+
+// inspectPersistedAcpSession skips stale sessions superseded by a newer Pi compaction entry.
+const makeCtx = (entries: unknown[], cwd = "/repo") =>
+  ({
+    cwd,
+    sessionManager: { getEntries: () => entries },
+  }) as unknown as ExtensionContext;
+
+assert.deepEqual(
+  inspectPersistedAcpSession(
+    makeCtx([
+      {
+        type: "custom",
+        customType: "antigravity-acp-session",
+        data: { sessionId: "s-old", cwd: "/repo", firstMessageKey: "user:5:hello:hello" },
+      },
+    ]),
+  ),
+  {
+    persisted: { sessionId: "s-old", firstMessageKey: "user:5:hello:hello" },
+    compactedSinceLastSession: false,
+  },
+);
+
+assert.deepEqual(
+  inspectPersistedAcpSession(
+    makeCtx([
+      {
+        type: "custom",
+        customType: "antigravity-acp-session",
+        data: { sessionId: "s-old", cwd: "/repo" },
+      },
+      { type: "compaction" },
+    ]),
+  ),
+  {
+    persisted: undefined,
+    compactedSinceLastSession: true,
+  },
+);
 
 assert.equal(manager.getSnapshot().alive, false);
 
