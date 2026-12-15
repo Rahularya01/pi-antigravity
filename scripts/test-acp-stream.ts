@@ -3,6 +3,7 @@ import type { Api, Context, Model, Tool } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   AcpSessionManager,
+  buildPiToolsSystemPromptAppend,
   buildPriorContextHandoff,
   filterPiToolsForAcpBridge,
   isInternalPiMcpToolCall,
@@ -382,6 +383,40 @@ assert.equal(
   true,
 );
 assert.equal(
+  isInternalPiMcpToolCall(
+    {
+      kind: "read",
+      title: "File ../.gemini/antigravity-cli/brain/conv-1/.system_generated/steps/31/output.txt",
+      locations: [
+        {
+          path: "/home/u/.gemini/antigravity-cli/brain/conv-1/.system_generated/steps/31/output.txt",
+        },
+      ],
+    },
+    "pi",
+  ),
+  true,
+);
+assert.equal(
+  isInternalPiMcpToolCall(
+    {
+      name: "read_file",
+      args: {
+        Path: "/home/u/.gemini/antigravity-cli/brain/conv-1/.system_generated/steps/44/media_0.png",
+      },
+    },
+    "pi",
+  ),
+  true,
+);
+assert.equal(
+  isInternalPiMcpToolCall(
+    { name: "read_file", args: { Path: "/home/u/project/src/index.ts" } },
+    "pi",
+  ),
+  false,
+);
+assert.equal(
   isInternalPiMcpToolCall({ name: "run_command", args: { CommandLine: "ls" } }, "pi"),
   false,
 );
@@ -409,6 +444,26 @@ assert.deepEqual(
   "google_search and generate_image are omitted from ACP bridge to avoid nested ACP sessions",
 );
 
+const promptWithoutPiWebSearch = buildPiToolsSystemPromptAppend(piTools) ?? "";
+assert.ok(promptWithoutPiWebSearch.includes("- read: { path: string }"));
+assert.ok(promptWithoutPiWebSearch.includes("use your own built-in `search_web` tool"));
+
+const promptWithPiWebSearch =
+  buildPiToolsSystemPromptAppend([
+    ...piTools,
+    {
+      name: "web_search",
+      description: "Native Pi web search",
+      parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+    },
+  ]) ?? "";
+assert.ok(promptWithPiWebSearch.includes("- web_search: { query: string }"));
+assert.ok(
+  promptWithPiWebSearch.includes(
+    'ALWAYS use Pi\'s `web_search` tool via `call_mcp_tool(ServerName="pi", ToolName="web_search", ...)`',
+  ),
+);
+
 const bridgeManager = new AcpSessionManager({
   clientOptions: { binary: process.execPath, args: ["-e", MCP_TOOL_SERVER] },
 });
@@ -423,6 +478,7 @@ try {
   assert.equal(turn1Res.content[0]?.type, "thinking");
   const tc = turn1Res.content.find((b) => b.type === "toolCall");
   assert.ok(tc && tc.type === "toolCall");
+  assert.match(tc.id, /^pi_acp_[0-9a-f-]{36}$/);
   assert.equal(tc.name, "read");
   assert.deepEqual(tc.arguments, { path: "package.json" });
 

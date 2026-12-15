@@ -151,13 +151,16 @@ function pickAllowPermission(params: AcpRequestPermissionParams): AcpRequestPerm
 
 /**
  * Check if an ACP tool call is an internal Pi MCP bridge step:
- * 1) `call_mcp_tool` targeting our local `pi` MCP server (Pi itself handles permissions), or
- * 2) `read_file` reading `agy`'s generated schema JSON under `.../mcp/pi/...`.
+ * 1) `call_mcp_tool` targeting our local `pi` MCP server (Pi itself handles permissions),
+ * 2) `read_file` reading `agy`'s generated schema JSON under `.../mcp/pi/...`, or
+ * 3) `read_file` reading `agy`'s internal MCP offload/spill files under
+ *    `.../brain/<id>/.system_generated/steps/...` (large MCP outputs and media).
  */
 export function isInternalPiMcpToolCall(
   toolCall:
     | {
         name?: string;
+        kind?: string;
         title?: string;
         args?: unknown;
         rawInput?: unknown;
@@ -168,13 +171,14 @@ export function isInternalPiMcpToolCall(
 ): boolean {
   if (!toolCall) return false;
   const name = (toolCall.name || "").toLowerCase();
+  const kind = (toolCall.kind || "").toLowerCase();
   const input = isRecord(toolCall.args)
     ? toolCall.args
     : isRecord(toolCall.rawInput)
       ? toolCall.rawInput
       : undefined;
 
-  if (name === "call_mcp_tool") {
+  if (name === "call_mcp_tool" || !name) {
     const serverName =
       typeof input?.ServerName === "string"
         ? input.ServerName
@@ -184,14 +188,21 @@ export function isInternalPiMcpToolCall(
     if (serverName === bridgeServerName) return true;
   }
 
-  if (name === "read_file") {
+  const isReadTool =
+    name === "read_file" || (!name && (kind === "read" || /^file\s/i.test(toolCall.title || "")));
+  if (isReadTool) {
     const filePath =
       typeof input?.Path === "string"
         ? input.Path
         : typeof input?.path === "string"
           ? input.path
           : toolCall.locations?.[0]?.path;
-    if (filePath && new RegExp(`[/\\\\]mcp[/\\\\]${bridgeServerName}[/\\\\]`, "i").test(filePath)) {
+    const escapedBridge = bridgeServerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (
+      filePath &&
+      (new RegExp(`[/\\\\]mcp[/\\\\]${escapedBridge}[/\\\\]`, "i").test(filePath) ||
+        /[/\\]brain[/\\][^/\\]+[/\\]\.system_generated[/\\]steps[/\\]/i.test(filePath))
+    ) {
       return true;
     }
   }
@@ -360,17 +371,22 @@ export class AcpSessionManager {
       }
     }
 
+    const systemAppend = buildPiToolsSystemPromptAppend(piTools);
+    const metaPayload = systemAppend
+      ? { _meta: { antigravity: { systemPrompt: { append: systemAppend } } } }
+      : {};
+
     // Try resuming an existing persisted ACP session when requested.
     if (options.resumeSessionId) {
       try {
         const loaded = await client.loadSession(
-          { sessionId: options.resumeSessionId, cwd, mcpServers },
+          { sessionId: options.resumeSessionId, cwd, mcpServers, ...metaPayload },
           options.signal,
         );
         this.sessionId = loaded.sessionId || options.resumeSessionId;
         this.sessionCwd = cwd;
         this.bridgedToolsSignature = toolsSignature;
-        this.ingestSessionMeta(loaded.models?.availableModels, loaded.configOptions, loaded._meta);
+        this.ingestSessionMeta(loaded.models, loaded.configOptions, loaded._meta);
         if (loaded.modes?.currentModeId) {
           this.absorbServerMode(loaded.modes.currentModeId);
         }
@@ -382,14 +398,11 @@ export class AcpSessionManager {
       }
     }
 
-    const systemAppend = buildPiToolsSystemPromptAppend(piTools);
     const created = await client.newSession(
       {
         cwd,
         mcpServers,
-        ...(systemAppend
-          ? { _meta: { antigravity: { systemPrompt: { append: systemAppend } } } }
-          : {}),
+        ...metaPayload,
       },
       options.signal,
     );
@@ -397,7 +410,7 @@ export class AcpSessionManager {
     this.sessionCwd = cwd;
     this.bridgedToolsSignature = toolsSignature;
     this.syncedUserTurns = 0;
-    this.ingestSessionMeta(created.models?.availableModels, created.configOptions, created._meta);
+    this.ingestSessionMeta(created.models, created.configOptions, created._meta);
     await this.applyModeToSession(client, this.sessionId, this.mode, options.signal);
     this.onSessionIdChanged?.(this.sessionId, cwd);
     this.updateStatusBadge();
@@ -611,12 +624,15 @@ export class AcpSessionManager {
   }
 
   private ingestSessionMeta(
-    availableModels?: AcpModelInfo[],
+    models?: { availableModels?: AcpModelInfo[]; currentModelId?: string },
     configOptions?: AcpConfigOption[],
     meta?: Record<string, unknown>,
   ): void {
-    if (availableModels && availableModels.length > 0) {
-      this.availableModels = availableModels;
+    if (models?.availableModels && models.availableModels.length > 0) {
+      this.availableModels = models.availableModels;
+    }
+    if (models?.currentModelId && !this.currentModelId) {
+      this.currentModelId = models.currentModelId;
     }
     if (configOptions) {
       this.ingestConfigOptions(configOptions);
