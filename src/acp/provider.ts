@@ -61,7 +61,7 @@ function extractPiTools(context: Context): Tool[] {
 }
 
 function extractMessageText(message: Message): string {
-  if (typeof message.content === "string") return message.content;
+  if (typeof message.content === "string") return message.content.trim();
   if (!Array.isArray(message.content)) return "";
   const parts: string[] = [];
   for (const block of message.content) {
@@ -70,6 +70,17 @@ function extractMessageText(message: Message): string {
     }
   }
   return parts.join("\n").trim();
+}
+
+function extractMessageImages(
+  message: Message,
+): Array<{ type: "image"; data: string; mimeType: string }> {
+  if (!Array.isArray(message.content)) return [];
+  return message.content.flatMap((item) =>
+    item.type === "image" && item.data && item.mimeType
+      ? [{ type: "image", data: item.data, mimeType: item.mimeType }]
+      : [],
+  );
 }
 
 function userMessageToPromptBlocks(message: Message): AcpPromptBlock[] {
@@ -446,16 +457,25 @@ export function streamAntigravityAcp(
             .map((m) => extractMessageText(m))
             .filter(Boolean)
             .join("\n\n");
+          const steeringImages = steeringMessages.flatMap((m) => extractMessageImages(m));
 
           for (let idx = 0; idx < matched.length; idx++) {
             const { pending, msg } = matched[idx];
             existingTurn.suspendedCalls.delete(msg.toolCallId);
             const mcpRes = piToolResultToMcpResult(msg);
-            if (steeringText && idx === matched.length - 1) {
-              mcpRes.content.push({
-                type: "text",
-                text: `\n\n<user_steering_message>\nThe user queued a follow-up message while tools were running:\n${sanitizeText(steeringText)}\n</user_steering_message>`,
-              });
+            if (idx === matched.length - 1) {
+              if (steeringText) {
+                mcpRes.content.push({
+                  type: "text",
+                  text: `\n\n<user_steering_message>\nThe user queued a follow-up message while tools were running:\n${sanitizeText(steeringText)}\n</user_steering_message>`,
+                });
+              } else if (steeringImages.length > 0) {
+                mcpRes.content.push({
+                  type: "text",
+                  text: "\n\n<user_steering_message>\nThe user queued a follow-up image while tools were running.\n</user_steering_message>",
+                });
+              }
+              mcpRes.content.push(...steeringImages);
             }
             pending.resolve(mcpRes);
           }
@@ -550,6 +570,8 @@ export function streamAntigravityAcp(
       let completedResult: { stopReason?: string; usage?: AcpPromptUsage } | undefined;
       let completedError: { error: Error; aborted: boolean } | undefined;
       let cancelled = false;
+      let promptInFlight = false;
+      let wakeCancelDelay: (() => void) | undefined;
       let cleanedUp = false;
 
       const flushToolBatch = () => {
@@ -582,6 +604,7 @@ export function streamAntigravityAcp(
         suspendedCalls,
         cancel: (reason?: string) => {
           cancelled = true;
+          wakeCancelDelay?.();
           const err = new Error(reason || "Antigravity ACP request aborted");
           for (const [id, pending] of suspendedCalls) {
             suspendedCalls.delete(id);
@@ -591,7 +614,9 @@ export function streamAntigravityAcp(
             pending.reject(err);
           }
           queuedCalls = [];
-          client.cancel(sessionId);
+          if (promptInFlight) {
+            client.cancel(sessionId);
+          }
           cleanupTurn();
         },
         attachSink: (sink: ActiveAcpTurnSink) => {
@@ -717,12 +742,33 @@ export function streamAntigravityAcp(
       // Retry briefly if `agy acp` is still draining a prior cancellation.
       const runPromptWithCancelRetry = async () => {
         for (let attempt = 0; ; attempt++) {
+          if (cancelled || options?.signal?.aborted) {
+            throw new Error("Antigravity ACP request aborted");
+          }
           try {
-            return await client.prompt({ sessionId, prompt: promptBlocks });
+            promptInFlight = true;
+            try {
+              return await client.prompt({ sessionId, prompt: promptBlocks });
+            } finally {
+              promptInFlight = false;
+            }
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            if (!cancelled && attempt < 6 && /running prompt is being cancelled/i.test(msg)) {
-              await new Promise((r) => setTimeout(r, 350));
+            if (
+              !cancelled &&
+              !options?.signal?.aborted &&
+              attempt < 6 &&
+              /running prompt is being cancelled/i.test(msg)
+            ) {
+              await new Promise<void>((resolve) => {
+                const finishDelay = () => {
+                  clearTimeout(timer);
+                  wakeCancelDelay = undefined;
+                  resolve();
+                };
+                const timer = setTimeout(finishDelay, 350);
+                wakeCancelDelay = finishDelay;
+              });
               continue;
             }
             throw err;

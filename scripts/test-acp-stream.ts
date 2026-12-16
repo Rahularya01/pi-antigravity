@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import type { Api, Context, Model, Tool } from "@earendil-works/pi-ai";
+import type {
+  Api,
+  AssistantMessageEventStream,
+  Context,
+  Model,
+  Tool,
+  UserMessage,
+} from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   AcpSessionManager,
@@ -210,7 +217,14 @@ try {
         api: ANTIGRAVITY_API,
         provider: "other",
         model: "other",
-        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
         stopReason: "stop",
         timestamp: 2,
       },
@@ -225,7 +239,10 @@ try {
   const res1 = await s1.result();
   assert.equal(res1.stopReason, "stop");
   assert.equal(res1.content[0]?.type, "thinking");
-  assert.equal(res1.content[0]?.type === "thinking" ? res1.content[0].thinking : "", "thinking step");
+  assert.equal(
+    res1.content[0]?.type === "thinking" ? res1.content[0].thinking : "",
+    "thinking step",
+  );
   assert.equal(res1.content[1]?.type, "text");
   assert.ok(
     res1.content[1]?.type === "text" &&
@@ -246,11 +263,7 @@ try {
 
   // 2. Second turn reuses existing ACP session and bridges interactive permission via ctx.ui.select
   const ctx2: Context = {
-    messages: [
-      ...ctx1.messages,
-      res1,
-      { role: "user", content: "NEED_PERMISSION", timestamp: 4 },
-    ],
+    messages: [...ctx1.messages, res1, { role: "user", content: "NEED_PERMISSION", timestamp: 4 }],
   };
   const s2 = streamAntigravityAcp(mockModel, ctx2, undefined, manager);
   const res2 = await s2.result();
@@ -263,22 +276,14 @@ try {
   // 3. Headless permission fails closed when autoApprove is false, approves when true
   manager.ui.setContext({ ...mockCtx, hasUI: false });
   const ctx3: Context = {
-    messages: [
-      ...ctx2.messages,
-      res2,
-      { role: "user", content: "NEED_PERMISSION", timestamp: 5 },
-    ],
+    messages: [...ctx2.messages, res2, { role: "user", content: "NEED_PERMISSION", timestamp: 5 }],
   };
   const res3 = await streamAntigravityAcp(mockModel, ctx3, undefined, manager).result();
   assert.equal(res3.content[0]?.type === "text" ? res3.content[0].text : "", "perm=cancelled");
 
   manager.setAutoApprove(true);
   const ctx4: Context = {
-    messages: [
-      ...ctx3.messages,
-      res3,
-      { role: "user", content: "NEED_PERMISSION", timestamp: 6 },
-    ],
+    messages: [...ctx3.messages, res3, { role: "user", content: "NEED_PERMISSION", timestamp: 6 }],
   };
   const res4 = await streamAntigravityAcp(mockModel, ctx4, undefined, manager).result();
   assert.equal(res4.content[0]?.type === "text" ? res4.content[0].text : "", "perm=allow_once");
@@ -286,11 +291,7 @@ try {
   // 4. Abort signal sends session/cancel and terminates stream as aborted
   const ac = new AbortController();
   const ctx5: Context = {
-    messages: [
-      ...ctx4.messages,
-      res4,
-      { role: "user", content: "TRIGGER_ABORT", timestamp: 7 },
-    ],
+    messages: [...ctx4.messages, res4, { role: "user", content: "TRIGGER_ABORT", timestamp: 7 }],
   };
   const s5 = streamAntigravityAcp(mockModel, ctx5, { signal: ac.signal }, manager);
   setTimeout(() => ac.abort(), 50);
@@ -346,7 +347,9 @@ process.stdin.on("data", (chunk) => {
           params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Need to read package.json via Pi tool." } } },
         });
         const callRes = await callPiMcp("tools/call", { name: "read", arguments: { path: "package.json" } }, 2);
-        const toolText = (callRes.result?.content || []).map((c) => c.text || "").join("");
+        const toolText = (callRes.result?.content || [])
+          .map((c) => c.type === "image" ? "[image:" + c.mimeType + ":" + c.data + "]" : (c.text || ""))
+          .join("");
         send({
           jsonrpc: "2.0", method: "session/update",
           params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Got file contents from Pi." } } },
@@ -400,7 +403,11 @@ const piTools: Tool[] = [
   {
     name: "generate_image",
     description: "Image gen (omitted from ACP bridge so agy uses native image-generator)",
-    parameters: { type: "object", properties: { prompt: { type: "string" } }, required: ["prompt"] },
+    parameters: {
+      type: "object",
+      properties: { prompt: { type: "string" } },
+      required: ["prompt"],
+    },
   },
 ];
 assert.deepEqual(
@@ -418,7 +425,12 @@ try {
     tools: piTools,
     messages: [{ role: "user", content: "Read package.json", timestamp: 1 }],
   };
-  const turn1Res = await streamAntigravityAcp(mockModel, turn1Ctx, undefined, bridgeManager).result();
+  const turn1Res = await streamAntigravityAcp(
+    mockModel,
+    turn1Ctx,
+    undefined,
+    bridgeManager,
+  ).result();
   assert.equal(turn1Res.stopReason, "toolUse");
   assert.equal(turn1Res.content[0]?.type, "thinking");
   const tc = turn1Res.content.find((b) => b.type === "toolCall");
@@ -442,7 +454,12 @@ try {
       },
     ],
   };
-  const turn2Res = await streamAntigravityAcp(mockModel, turn2Ctx, undefined, bridgeManager).result();
+  const turn2Res = await streamAntigravityAcp(
+    mockModel,
+    turn2Ctx,
+    undefined,
+    bridgeManager,
+  ).result();
   assert.equal(turn2Res.stopReason, "stop");
   assert.equal(turn2Res.content[0]?.type, "thinking");
   const finalText = turn2Res.content.find((b) => b.type === "text");
@@ -450,63 +467,85 @@ try {
   assert.equal(finalText.text, 'hasRead=true;content={"version":"0.16.0"}');
   assert.equal(bridgeManager.getSnapshot().piToolsBridged, 1);
 
-  // Turn 3: mid-turn steering message appended right after `toolResult` resumes
-  // the active ACP turn and delivers steering text without cancelling (#175).
-  const steerTurn1Ctx: Context = {
-    tools: piTools,
-    messages: [
-      ...turn2Ctx.messages,
-      turn2Res,
-      { role: "user", content: "Read again with steering", timestamp: 3 },
-    ],
-  };
-  const steerTurn1Res = await streamAntigravityAcp(
-    mockModel,
-    steerTurn1Ctx,
-    undefined,
-    bridgeManager,
-  ).result();
-  const steerTc = steerTurn1Res.content.find((b) => b.type === "toolCall");
-  assert.ok(steerTc && steerTc.type === "toolCall");
-
-  const steerTurn2Res = await streamAntigravityAcp(
-    mockModel,
+  // Mid-turn steering after a toolResult resumes the active ACP turn (#175).
+  const steeringText = "Focus on dependencies only";
+  const steeringImage = { type: "image", data: "aGVsbG8=", mimeType: "image/png" } as const;
+  const textTag = `\n\n<user_steering_message>\nThe user queued a follow-up message while tools were running:\n${steeringText}\n</user_steering_message>`;
+  const imageTag =
+    "\n\n<user_steering_message>\nThe user queued a follow-up image while tools were running.\n</user_steering_message>";
+  const imageEcho = "[image:image/png:aGVsbG8=]";
+  const steeringCases: Array<{
+    label: string;
+    steeringContents: UserMessage["content"][];
+    expectedSuffix: string;
+  }> = [
+    { label: "text only", steeringContents: [steeringText], expectedSuffix: textTag },
     {
-      tools: piTools,
-      messages: [
-        ...steerTurn1Ctx.messages,
-        steerTurn1Res,
-        {
-          role: "toolResult",
-          toolCallId: steerTc.id,
-          toolName: "read",
-          content: [{ type: "text", text: "file-body" }],
-          isError: false,
-          timestamp: 4,
-        },
-        { role: "user", content: "Focus on dependencies only", timestamp: 5 },
-      ],
+      label: "text and image",
+      steeringContents: [[{ type: "text", text: steeringText }, steeringImage]],
+      expectedSuffix: textTag + imageEcho,
     },
-    undefined,
-    bridgeManager,
-  ).result();
-  assert.equal(steerTurn2Res.stopReason, "stop");
-  const steerFinalText = steerTurn2Res.content.find((b) => b.type === "text");
-  assert.ok(steerFinalText && steerFinalText.type === "text");
-  assert.ok(steerFinalText.text.includes("file-body"));
-  assert.ok(steerFinalText.text.includes("<user_steering_message>"));
-  assert.ok(steerFinalText.text.includes("Focus on dependencies only"));
+    {
+      label: "image only",
+      // A whitespace-only message must not mask the image-only attribution.
+      steeringContents: ["   ", [steeringImage]],
+      expectedSuffix: imageTag + imageEcho,
+    },
+  ];
+  const steerCtx: Context = { tools: piTools, messages: [...turn2Ctx.messages, turn2Res] };
+  let timestamp = 3;
+  for (const { label, steeringContents, expectedSuffix } of steeringCases) {
+    steerCtx.messages.push({
+      role: "user",
+      content: "Read again with steering",
+      timestamp: timestamp++,
+    });
+    const steerTurn1Res = await streamAntigravityAcp(
+      mockModel,
+      steerCtx,
+      undefined,
+      bridgeManager,
+    ).result();
+    const steerTc = steerTurn1Res.content.find((b) => b.type === "toolCall");
+    assert.ok(steerTc, `${label}: expected a suspended tool call`);
+
+    steerCtx.messages.push(steerTurn1Res, {
+      role: "toolResult",
+      toolCallId: steerTc.id,
+      toolName: "read",
+      content: [{ type: "text", text: "file-body" }],
+      isError: false,
+      timestamp: timestamp++,
+    });
+    for (const content of steeringContents) {
+      steerCtx.messages.push({ role: "user", content, timestamp: timestamp++ });
+    }
+    const steerTurn2Res = await streamAntigravityAcp(
+      mockModel,
+      steerCtx,
+      undefined,
+      bridgeManager,
+    ).result();
+    assert.equal(steerTurn2Res.stopReason, "stop", label);
+    const steerFinalText = steerTurn2Res.content.find((b) => b.type === "text");
+    assert.equal(steerFinalText?.text, "hasRead=true;content=file-body" + expectedSuffix, label);
+    steerCtx.messages.push(steerTurn2Res);
+  }
 } finally {
   await bridgeManager.shutdown();
 }
 
-// 6. Consecutive trailing user messages & transient cancellation retry (#175)
+// 6. Consecutive trailing user messages, cancellation ordering & retry (#175)
 const CANCEL_RETRY_AND_MULTI_USER_SERVER = `
 let buf = "";
-let cancelRetryCount = 0;
-let cancelling = false;
 let pendingPromptId = null;
+const attemptsByTag = { RETRY_TRANSIENT_CANCEL: 0, ABORT_DURING_RETRY: 0 };
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const sendChunk = (sessionId, sessionUpdate, text) => send({
+  jsonrpc: "2.0",
+  method: "session/update",
+  params: { sessionId, update: { sessionUpdate, content: { type: "text", text } } },
+});
 
 process.stdin.on("data", (chunk) => {
   buf += chunk.toString("utf8");
@@ -522,110 +561,137 @@ process.stdin.on("data", (chunk) => {
     } else if (msg.method === "session/close" || msg.method === "session/set_model") {
       send({ jsonrpc: "2.0", id: msg.id, result: {} });
     } else if (msg.method === "session/cancel") {
-      cancelling = true;
       const idToFinish = pendingPromptId;
-      pendingPromptId = null;
-      setTimeout(() => {
-        if (idToFinish !== null) {
-          send({ jsonrpc: "2.0", id: idToFinish, result: { stopReason: "cancelled" } });
-        }
+      if (idToFinish !== null) {
         setTimeout(() => {
-          cancelling = false;
-        }, 120);
-      }, 60);
+          send({ jsonrpc: "2.0", id: idToFinish, result: { stopReason: "cancelled" } });
+          pendingPromptId = null;
+        }, 60);
+      }
     } else if (msg.method === "session/prompt") {
+      if (pendingPromptId !== null) {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "PREMATURE_PROMPT_BEFORE_SETTLE" } });
+        continue;
+      }
+      const { sessionId } = msg.params;
       const text = (msg.params.prompt || []).map((p) => p.text || "").join(" | ");
       if (text.includes("HOLD_OPEN")) {
         pendingPromptId = msg.id;
+        sendChunk(sessionId, "agent_thought_chunk", "holding");
         continue;
       }
-      if (cancelling || cancelRetryCount < 1 && text.includes("AFTER_CANCEL")) {
-        cancelRetryCount += 1;
-        send({
-          jsonrpc: "2.0",
-          id: msg.id,
-          error: {
-            code: -32000,
-            message: "Can't add this prompt to session cancel-s1: the running prompt is being cancelled; wait for it to finish, then send this prompt again",
-          },
-        });
-        continue;
+      let reply = "echo:" + text;
+      const tag = Object.keys(attemptsByTag).find((tag) => text.includes(tag));
+      if (tag) {
+        const attempt = ++attemptsByTag[tag];
+        if (attempt === 1) {
+          send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "the running prompt is being cancelled" } });
+          if (tag === "ABORT_DURING_RETRY") {
+            sendChunk(sessionId, "agent_thought_chunk", "retry_armed");
+          }
+          continue;
+        }
+        reply = "echo:" + tag + ":" + attempt;
+      } else if (text.includes("REPORT_ATTEMPTS")) {
+        reply = "attempts=" + attemptsByTag.ABORT_DURING_RETRY;
       }
-      send({
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          sessionId: msg.params.sessionId,
-          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "echo:" + text } },
-        },
-      });
+      sendChunk(sessionId, "agent_message_chunk", reply);
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
     }
   }
 });
 `;
 
+async function waitForThinkingStart(stream: AssistantMessageEventStream, marker: string) {
+  const waitForEvent = async () => {
+    for await (const event of stream) {
+      if (event.type === "thinking_start") return;
+    }
+    throw new Error(`${marker}: stream ended before thinking_start`);
+  };
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      waitForEvent(),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(
+          () => reject(new Error(`${marker}: timed out waiting for thinking_start`)),
+          2_000,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 const cancelRetryManager = new AcpSessionManager({
   clientOptions: { binary: process.execPath, args: ["-e", CANCEL_RETRY_AND_MULTI_USER_SERVER] },
 });
 try {
   // Multiple consecutive trailing user messages are all forwarded together.
-  const multiRes = await streamAntigravityAcp(
-    mockModel,
-    {
-      messages: [
-        { role: "user", content: "First queued note", timestamp: 1 },
-        { role: "user", content: "Second queued note", timestamp: 2 },
-      ],
-    },
-    undefined,
-    cancelRetryManager,
-  ).result();
+  const ctx: Context = {
+    messages: [
+      { role: "user", content: "First queued note", timestamp: 1 },
+      { role: "user", content: "Second queued note", timestamp: 2 },
+    ],
+  };
+  const startTurn = (signal?: AbortSignal) =>
+    streamAntigravityAcp(mockModel, ctx, signal ? { signal } : undefined, cancelRetryManager);
+  const multiRes = await startTurn().result();
   assert.equal(multiRes.stopReason, "stop");
   assert.equal(
     multiRes.content[0]?.type === "text" ? multiRes.content[0].text : "",
     "echo:First queued note | Second queued note",
   );
 
-  // Start a turn that stays open, abort it, then immediately send the next turn:
-  // awaits cancellation and retries transient "running prompt is being cancelled".
+  // Wait for the mock to hold a prompt open, then abort and send the next turn
+  // without waiting in the test. The provider must wait for the cancelled result.
+  ctx.messages.push(multiRes, { role: "user", content: "HOLD_OPEN", timestamp: 3 });
   const holdAc = new AbortController();
-  const holdStream = streamAntigravityAcp(
-    mockModel,
-    {
-      messages: [
-        { role: "user", content: "First queued note", timestamp: 1 },
-        { role: "user", content: "Second queued note", timestamp: 2 },
-        multiRes,
-        { role: "user", content: "HOLD_OPEN", timestamp: 3 },
-      ],
-    },
-    { signal: holdAc.signal },
-    cancelRetryManager,
-  );
-  setTimeout(() => holdAc.abort(), 40);
+  const holdStream = startTurn(holdAc.signal);
+  await waitForThinkingStart(holdStream, "HOLD_OPEN");
+  holdAc.abort();
   const holdRes = await holdStream.result();
   assert.equal(holdRes.stopReason, "aborted");
 
-  const nextRes = await streamAntigravityAcp(
-    mockModel,
-    {
-      messages: [
-        { role: "user", content: "First queued note", timestamp: 1 },
-        { role: "user", content: "Second queued note", timestamp: 2 },
-        multiRes,
-        { role: "user", content: "HOLD_OPEN", timestamp: 3 },
-        holdRes,
-        { role: "user", content: "AFTER_CANCEL", timestamp: 4 },
-      ],
-    },
-    undefined,
-    cancelRetryManager,
-  ).result();
-  assert.equal(nextRes.stopReason, "stop");
+  ctx.messages.push(holdRes, { role: "user", content: "AFTER_CANCEL", timestamp: 4 });
+  const nextRes = await startTurn().result();
   assert.equal(
-    nextRes.content[0]?.type === "text" ? nextRes.content[0].text : "",
-    "echo:AFTER_CANCEL",
+    nextRes.stopReason,
+    "stop",
+    `AFTER_CANCEL: ${nextRes.errorMessage ?? nextRes.stopReason}`,
+  );
+  assert.equal(nextRes.content.find((b) => b.type === "text")?.text, "echo:AFTER_CANCEL");
+
+  // A transient ACP rejection is retried exactly once before the mock succeeds.
+  ctx.messages.push(nextRes, { role: "user", content: "RETRY_TRANSIENT_CANCEL", timestamp: 5 });
+  const retryRes = await startTurn().result();
+  assert.equal(retryRes.stopReason, "stop");
+  assert.equal(
+    retryRes.content.find((b) => b.type === "text")?.text,
+    "echo:RETRY_TRANSIENT_CANCEL:2",
+  );
+
+  ctx.messages.push(retryRes, { role: "user", content: "ABORT_DURING_RETRY", timestamp: 6 });
+  const retryAc = new AbortController();
+  const retryStream = startTurn(retryAc.signal);
+  // The mock sends the transient error before its thinking update. Yield one
+  // macrotask so the retry has entered backoff before we abort.
+  await waitForThinkingStart(retryStream, "ABORT_DURING_RETRY");
+  await new Promise((r) => setTimeout(r, 0));
+  retryAc.abort();
+  const abortRes = await retryStream.result();
+  assert.equal(abortRes.stopReason, "aborted");
+
+  await new Promise((r) => setTimeout(r, 400));
+  ctx.messages.push(abortRes, { role: "user", content: "REPORT_ATTEMPTS", timestamp: 7 });
+  const reportRes = await startTurn().result();
+  assert.equal(reportRes.stopReason, "stop");
+  assert.equal(
+    reportRes.content.find((b) => b.type === "text")?.text,
+    "attempts=1",
+    "REPORT_ATTEMPTS",
   );
 } finally {
   await cancelRetryManager.shutdown();
