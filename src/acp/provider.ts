@@ -247,12 +247,8 @@ function applyAcpUsage(
     } else {
       totalTokens = outputTokens;
     }
-  } else if (hasContextUsed && totalTokens > used) {
-    // Cap live context fill without rescaling the single-round token counts.
-    totalTokens = used;
-  }
-
-  if (hasContextUsed && totalTokens === 0) {
+  } else if (hasContextUsed) {
+    // Report live context occupancy without rescaling the single-round component counts.
     totalTokens = used;
   }
 

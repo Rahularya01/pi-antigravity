@@ -616,6 +616,9 @@ process.stdin.on("data", (chunk) => {
       if (promptText === "MISSING_USAGE") {
         used = 54_321;
         usage = undefined;
+      } else if (promptText === "PARTIAL_USAGE") {
+        used = 54_321;
+        usage = { outputTokens: 100 };
       } else if (promptText === "SINGLE_ROUND_USAGE") {
         used = 100_000;
         usage = {
@@ -678,6 +681,20 @@ try {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   });
   assert.equal(isContextOverflow(missingUsageRes, pricedModel.contextWindow), false);
+
+  const partialUsageRes = await streamAntigravityAcp(
+    pricedModel,
+    { messages: [{ role: "user", content: "PARTIAL_USAGE", timestamp: 1 }] },
+    undefined,
+    builtinUsageManager,
+  ).result();
+  assert.equal(partialUsageRes.usage.totalTokens, 54_321);
+  assert.equal(partialUsageRes.usage.input, 0);
+  assert.equal(partialUsageRes.usage.cacheRead, 0);
+  assert.equal(partialUsageRes.usage.cacheWrite, 0);
+  assert.equal(partialUsageRes.usage.output, 100);
+  const expectedPartialCost = (100 * 12) / 1_000_000;
+  assert.ok(Math.abs(partialUsageRes.usage.cost.total - expectedPartialCost) < 1e-6);
 
   const singleRoundRes = await streamAntigravityAcp(
     pricedModel,
