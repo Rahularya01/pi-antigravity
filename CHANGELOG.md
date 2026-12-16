@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **ACP mid-turn steering and cancellation race:** Resume suspended Pi MCP tool calls even when steered `user` messages follow `toolResult` (delivering the steering text in the tool response instead of cancelling the active turn), await `session/cancel` settlement with bounded retry on transient cancellation errors, and forward all consecutive trailing `user` messages on fresh turns (#175).
+
 ## [0.17.0] - 2026-12-11
 
 ### Added
