@@ -365,31 +365,34 @@ const MAX_TOOL_SCHEMA_SUMMARY_CHARS = 320;
 
 function formatSchemaValueType(node: unknown, depth: number): string {
   if (!isRecord(node)) return "unknown";
-  if (Array.isArray(node.enum) && node.enum.length > 0 && node.enum.length <= 8) {
-    return node.enum.map((v) => JSON.stringify(v)).join(" | ");
+  if (Array.isArray(node.allOf) || typeof node.$ref === "string") return "...";
+  if (node.const !== undefined) return JSON.stringify(node.const);
+  if (Array.isArray(node.enum) && node.enum.length > 0) {
+    const values = node.enum.slice(0, 8).map((value) => JSON.stringify(value));
+    if (node.enum.length > 8) values.push("...");
+    return values.join(" | ");
   }
   const union = Array.isArray(node.anyOf)
     ? node.anyOf
     : Array.isArray(node.oneOf)
       ? node.oneOf
       : undefined;
-  if (union && union.length > 0 && depth < 2) {
-    return union
-      .slice(0, 5)
-      .map((branch) => formatSchemaValueType(branch, depth + 1))
-      .join(" | ");
+  if (union) {
+    if (depth >= 2 || union.length === 0) return "...";
+    const branches = union.slice(0, 5).map((branch) => formatSchemaValueType(branch, depth + 1));
+    if (union.length > 5) branches.push("...");
+    return branches.join(" | ");
   }
   if (node.type === "array") {
+    if (Array.isArray(node.items)) return "Array<...>";
     return isRecord(node.items)
       ? `Array<${formatSchemaValueType(node.items, depth + 1)}>`
       : "unknown[]";
   }
-  if (node.type === "object" || isRecord(node.properties)) {
-    if (depth < 2 && isRecord(node.properties)) {
-      return formatSchemaObject(node, depth + 1);
-    }
-    return "object";
+  if (isRecord(node.properties)) {
+    return depth < 2 ? formatSchemaObject(node, depth + 1) : "{ ... }";
   }
+  if (isRecord(node.patternProperties) || isRecord(node.additionalProperties)) return "{ ... }";
   if (typeof node.type === "string") return node.type;
   if (Array.isArray(node.type)) return node.type.map(String).join(" | ");
   return "unknown";
@@ -398,7 +401,18 @@ function formatSchemaValueType(node: unknown, depth: number): string {
 function formatSchemaObject(schema: Record<string, unknown>, depth: number): string {
   const props = isRecord(schema.properties) ? schema.properties : {};
   const keys = Object.keys(props);
-  if (keys.length === 0) return "{}";
+  if (keys.length === 0) {
+    if (
+      depth === 0 &&
+      (Array.isArray(schema.anyOf) ||
+        Array.isArray(schema.oneOf) ||
+        Array.isArray(schema.allOf) ||
+        typeof schema.$ref === "string")
+    ) {
+      return formatSchemaValueType(schema, 0);
+    }
+    return "{}";
+  }
   const required = new Set(
     Array.isArray(schema.required)
       ? schema.required.filter((k): k is string => typeof k === "string")
@@ -455,7 +469,7 @@ export function buildPiToolsSystemPromptAppend(tools: readonly Tool[]): string |
     'Pi provides its native tools on the MCP server named "pi" with these Arguments schemas:',
     ...schemaLines,
     `ALWAYS prefer calling these Pi tools via \`call_mcp_tool\` with \`ServerName: "pi"\` instead of your built-in file, shell, or web tools whenever a matching Pi tool is available (for example, use Pi ${preferExamples}).`,
-    'Invoke `call_mcp_tool(ServerName="pi", ToolName="<tool>", Arguments={...})` directly from the parameter schemas above without first calling `read_file` on `mcp/pi/*.json` (only read `mcp/pi/<tool>.json` if a schema above is truncated with `...`).',
+    'Invoke `call_mcp_tool(ServerName="pi", ToolName="<tool>", Arguments={...})` directly from the parameter schemas above without first calling `read_file` on `mcp/pi/*.json` (only read `mcp/pi/<tool>.json` if a schema above contains `...`).',
     "If an MCP tool output exceeds inline limits and is saved to `.system_generated/steps/*/output.txt`, inspect bounded ranges (`limit <= 160` or `head`/`cut`) rather than reading the entire large file back in one MCP call.",
     webAndImageLine,
     "This ensures Pi executes tools natively with the user's extensions, hooks, diffs, and UI without extra session overhead.",

@@ -1,15 +1,21 @@
 import assert from "node:assert/strict";
 import type { Api, Context, Model, Tool } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import {
   AcpSessionManager,
+  AcpUiBridge,
   buildPiToolsSystemPromptAppend,
   buildPriorContextHandoff,
   filterPiToolsForAcpBridge,
   isInternalPiMcpToolCall,
   streamAntigravityAcp,
 } from "../src/acp/index.js";
+import { isAgySpillFileRead } from "../src/acp/session.js";
 import { ANTIGRAVITY_API } from "../src/types/types.js";
+
+const SPILL_FILE_PATH =
+  "/home/u/.gemini/antigravity-cli/brain/conv-1/.system_generated/steps/31/output.txt";
 
 // Inline mock ACP JSON-RPC stdio server executed via `node -e`.
 const MOCK_ACP_SERVER = `
@@ -85,7 +91,8 @@ process.stdin.on("data", (chunk) => {
         continue;
       }
 
-      if (promptText.includes("NEED_PERMISSION")) {
+      const isSpillPermission = promptText.includes("NEED_SPILL_PERMISSION");
+      if (isSpillPermission || promptText.includes("NEED_PERMISSION")) {
         const permId = "perm-1";
         send({
           jsonrpc: "2.0",
@@ -93,7 +100,9 @@ process.stdin.on("data", (chunk) => {
           method: "session/request_permission",
           params: {
             sessionId,
-            toolCall: { toolCallId: "tc-1", title: "Run shell command", kind: "execute", rawInput: { command: "ls -la" } },
+            toolCall: isSpillPermission
+              ? { toolCallId: "tc-1", name: "read_file", kind: "read", rawInput: { Path: ${JSON.stringify(SPILL_FILE_PATH)} } }
+              : { toolCallId: "tc-1", title: "Run shell command", kind: "execute", rawInput: { command: "ls -la" } },
             options: [
               { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
               { optionId: "reject_once", name: "Deny", kind: "reject_once" },
@@ -119,6 +128,13 @@ process.stdin.on("data", (chunk) => {
         method: "session/update",
         params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: "tc-read", status: "completed" } },
       });
+      for (const update of [
+        { sessionUpdate: "tool_call", toolCallId: "tc-spill", kind: "read", title: "Read saved output", status: "in_progress" },
+        { sessionUpdate: "tool_call_update", toolCallId: "tc-spill", status: "in_progress", locations: [{ path: ${JSON.stringify(SPILL_FILE_PATH)} }] },
+        { sessionUpdate: "tool_call_update", toolCallId: "tc-spill", status: "completed" },
+      ]) {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+      }
       send({
         jsonrpc: "2.0",
         method: "session/update",
@@ -186,7 +202,7 @@ const mockCtx = {
     setStatus: (_key: string, text: string | undefined) => statusCalls.push(text),
     select: async (title: string, options: string[]) => {
       selectPrompts.push(title);
-      return options[0];
+      return title.includes(SPILL_FILE_PATH) ? options[1] : options[0];
     },
   },
 } as unknown as ExtensionContext;
@@ -237,7 +253,15 @@ try {
   assert.equal(res1.usage.output, 40); // outputTokens + thoughtTokens
   assert.equal(res1.usage.cacheRead, 20);
   assert.ok(widgetCalls.some((w) => w?.some((line) => line.includes("Read file"))));
-  assert.equal(widgetCalls[widgetCalls.length - 1], undefined, "widget cleared at end of turn");
+  const visibleSpillRow = widgetCalls.findIndex((lines) =>
+    lines?.includes("  ● Read saved output"),
+  );
+  assert.ok(visibleSpillRow > 0, "pathless read appears in the widget");
+  assert.deepEqual(
+    widgetCalls.slice(visibleSpillRow + 1),
+    [widgetCalls[visibleSpillRow - 1], undefined],
+    "the path update removes just the spill row; completion does not recreate it before cleanup",
+  );
 
   const snap1 = manager.getSnapshot();
   assert.equal(snap1.alive, true);
@@ -261,13 +285,34 @@ try {
   assert.match(selectPrompts[0], /Run shell command/);
   assert.equal(res2.content[0]?.type === "text" ? res2.content[0].text : "", "perm=allow_once");
 
+  // Spill reads are hidden in the widget, but still use the interactive permission handler.
+  const spillPermissionCtx: Context = {
+    messages: [
+      ...ctx2.messages,
+      res2,
+      { role: "user", content: "NEED_SPILL_PERMISSION", timestamp: 5 },
+    ],
+  };
+  const spillPermissionRes = await streamAntigravityAcp(
+    mockModel,
+    spillPermissionCtx,
+    undefined,
+    manager,
+  ).result();
+  assert.equal(selectPrompts.length, 2, "spill-file read is sent to ui.select");
+  assert.ok(selectPrompts[1].includes(SPILL_FILE_PATH));
+  assert.equal(
+    spillPermissionRes.content[0]?.type === "text" ? spillPermissionRes.content[0].text : "",
+    "perm=reject_once",
+  );
+
   // 3. Headless permission fails closed when autoApprove is false, approves when true
   manager.ui.setContext({ ...mockCtx, hasUI: false });
   const ctx3: Context = {
     messages: [
-      ...ctx2.messages,
-      res2,
-      { role: "user", content: "NEED_PERMISSION", timestamp: 5 },
+      ...spillPermissionCtx.messages,
+      spillPermissionRes,
+      { role: "user", content: "NEED_PERMISSION", timestamp: 6 },
     ],
   };
   const res3 = await streamAntigravityAcp(mockModel, ctx3, undefined, manager).result();
@@ -278,7 +323,7 @@ try {
     messages: [
       ...ctx3.messages,
       res3,
-      { role: "user", content: "NEED_PERMISSION", timestamp: 6 },
+      { role: "user", content: "NEED_PERMISSION", timestamp: 7 },
     ],
   };
   const res4 = await streamAntigravityAcp(mockModel, ctx4, undefined, manager).result();
@@ -290,7 +335,7 @@ try {
     messages: [
       ...ctx4.messages,
       res4,
-      { role: "user", content: "TRIGGER_ABORT", timestamp: 7 },
+      { role: "user", content: "TRIGGER_ABORT", timestamp: 8 },
     ],
   };
   const s5 = streamAntigravityAcp(mockModel, ctx5, { signal: ac.signal }, manager);
@@ -302,6 +347,18 @@ try {
 }
 
 assert.equal(manager.getSnapshot().alive, false);
+
+// Removing the only tracked tool clears its row and restores the turn's working message.
+const ui = new AcpUiBridge();
+ui.setContext(mockCtx);
+ui.beginTurn();
+const initialWorkingMessage = workingCalls.at(-1);
+ui.onToolCall({ toolCallId: "tc-hide", title: "Read saved output", status: "in_progress" });
+assert.ok(widgetCalls.at(-1)?.includes("  ● Read saved output"));
+assert.equal(workingCalls.at(-1), "Antigravity ACP: Read saved output");
+ui.removeToolCall("tc-hide");
+assert.equal(widgetCalls.at(-1), undefined);
+assert.equal(workingCalls.at(-1), initialWorkingMessage);
 
 // 5. End-to-end Pi MCP tool loop bridge:
 //    Mock ACP server receives `mcpServers: [{ type: "http", name: "pi", url, headers }]`,
@@ -383,32 +440,31 @@ assert.equal(
   true,
 );
 assert.equal(
-  isInternalPiMcpToolCall(
-    {
-      kind: "read",
-      title: "File ../.gemini/antigravity-cli/brain/conv-1/.system_generated/steps/31/output.txt",
-      locations: [
-        {
-          path: "/home/u/.gemini/antigravity-cli/brain/conv-1/.system_generated/steps/31/output.txt",
-        },
-      ],
-    },
-    "pi",
-  ),
-  true,
+  isInternalPiMcpToolCall({ name: "read_file", args: { Path: "mcp/pi/../other/read.json" } }, "pi"),
+  false,
+  "paths with parent-directory segments must not bypass approval",
 );
 assert.equal(
-  isInternalPiMcpToolCall(
-    {
-      name: "read_file",
-      args: {
-        Path: "/home/u/.gemini/antigravity-cli/brain/conv-1/.system_generated/steps/44/media_0.png",
-      },
-    },
-    "pi",
-  ),
-  true,
+  isInternalPiMcpToolCall({ kind: "execute", rawInput: { ServerName: "pi" } }, "pi"),
+  false,
+  "server arguments alone do not identify an MCP tool call for approval",
 );
+for (const spillRead of [
+  {
+    kind: "read",
+    title: "File ../.gemini/antigravity-cli/brain/conv-1/.system_generated/steps/31/output.txt",
+    locations: [{ path: SPILL_FILE_PATH }],
+  },
+  {
+    name: "read_file",
+    args: {
+      Path: "/home/u/.gemini/antigravity-cli/brain/conv-1/.system_generated/steps/44/media_0.png",
+    },
+  },
+]) {
+  assert.equal(isInternalPiMcpToolCall(spillRead, "pi"), false);
+  assert.equal(isAgySpillFileRead(spillRead), true);
+}
 assert.equal(
   isInternalPiMcpToolCall(
     { name: "read_file", args: { Path: "/home/u/project/src/index.ts" } },
@@ -444,9 +500,64 @@ assert.deepEqual(
   "google_search and generate_image are omitted from ACP bridge to avoid nested ACP sessions",
 );
 
+function toolSchemaLine(prompt: string, toolName: string): string | undefined {
+  return prompt.split("\n").find((line) => line.startsWith(`- ${toolName}: `));
+}
+
 const promptWithoutPiWebSearch = buildPiToolsSystemPromptAppend(piTools) ?? "";
-assert.ok(promptWithoutPiWebSearch.includes("- read: { path: string }"));
+assert.equal(toolSchemaLine(promptWithoutPiWebSearch, "read"), "- read: { path: string }");
 assert.ok(promptWithoutPiWebSearch.includes("use your own built-in `search_web` tool"));
+
+const promptWithComplexSchemas =
+  buildPiToolsSystemPromptAppend([
+    {
+      name: "long_enum",
+      description: "Long enum",
+      parameters: {
+        properties: { mode: { enum: ["a", "b", "c", "d", "e", "f", "g", "h", "i"] } },
+        required: ["mode"],
+      },
+    },
+    {
+      name: "literal_union",
+      description: "TypeBox literal union",
+      parameters: Type.Object({
+        mode: Type.Union([Type.Literal("fast"), Type.Literal("slow"), Type.Literal("auto")]),
+      }),
+    },
+    {
+      name: "root_union",
+      description: "Six-branch root union",
+      parameters: {
+        oneOf: ["string", "number", "integer", "boolean", "null", "object"].map((type) => ({
+          type,
+        })),
+      },
+    },
+    {
+      name: "nested_fields",
+      description: "Nested fields beyond the summary depth",
+      parameters: Type.Object({
+        a: Type.Object({ b: Type.Object({ c: Type.Object({ d: Type.String() }) }) }),
+      }),
+    },
+  ]) ?? "";
+assert.equal(
+  toolSchemaLine(promptWithComplexSchemas, "long_enum"),
+  '- long_enum: { mode: "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | ... }',
+);
+assert.equal(
+  toolSchemaLine(promptWithComplexSchemas, "literal_union"),
+  '- literal_union: { mode: "fast" | "slow" | "auto" }',
+);
+assert.equal(
+  toolSchemaLine(promptWithComplexSchemas, "root_union"),
+  "- root_union: string | number | integer | boolean | null | ...",
+);
+assert.equal(
+  toolSchemaLine(promptWithComplexSchemas, "nested_fields"),
+  "- nested_fields: { a: { b: { c: { ... } } } }",
+);
 
 const promptWithPiWebSearch =
   buildPiToolsSystemPromptAppend([

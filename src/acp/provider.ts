@@ -30,6 +30,7 @@ import { isRecord, sanitizeText } from "../utils/util.js";
 import type { IncomingPiToolCall, McpToolCallResult } from "./mcp-bridge.js";
 import type { AcpPromptBlock, AcpPromptUsage, AcpSessionUpdate } from "./protocol.js";
 import {
+  isAgySpillFileRead,
   isInternalPiMcpToolCall,
   type AcpSessionManager,
   type ActiveAcpTurnController,
@@ -501,6 +502,7 @@ export function streamAntigravityAcp(
       // Build the multi-turn ACP controller that bridges Pi MCP tool calls cleanly.
       const suspendedCalls = new Map<string, IncomingPiToolCall>();
       const hiddenToolCallIds = new Set<string>();
+      const seenToolCalls = new Map<string, { name?: string; kind?: string; title?: string }>();
       let currentSink: ActiveAcpTurnSink | undefined;
       let queuedCalls: IncomingPiToolCall[] = [];
       let batchImmediate: ReturnType<typeof setImmediate> | undefined;
@@ -602,27 +604,37 @@ export function streamAntigravityAcp(
               rawInput?: unknown;
               locations?: Array<{ path?: string; line?: number }>;
             };
-            // Hide internal Pi MCP schema reads, bridge calls, and spill-file reads
-            // so Pi's native tool UI is the single source of truth.
+            const { toolCallId } = toolObj;
+            if (typeof toolCallId !== "string" || hiddenToolCallIds.has(toolCallId)) break;
+
+            // Sparse updates can reveal the path only after the call has appeared in the widget.
+            const prior =
+              update.sessionUpdate === "tool_call_update"
+                ? seenToolCalls.get(toolCallId)
+                : undefined;
+            const identity = {
+              name: toolObj.name ?? prior?.name,
+              kind: toolObj.kind ?? prior?.kind,
+              title: toolObj.title ?? prior?.title,
+            };
+            const mergedToolObj = { ...toolObj, ...identity };
             if (
-              (typeof toolObj.toolCallId === "string" &&
-                hiddenToolCallIds.has(toolObj.toolCallId)) ||
-              isInternalPiMcpToolCall(toolObj, manager.mcpBridge.name)
+              isInternalPiMcpToolCall(mergedToolObj, manager.mcpBridge.name) ||
+              isAgySpillFileRead(mergedToolObj)
             ) {
-              if (typeof toolObj.toolCallId === "string") {
-                hiddenToolCallIds.add(toolObj.toolCallId);
-              }
+              hiddenToolCallIds.add(toolCallId);
+              seenToolCalls.delete(toolCallId);
+              manager.ui.removeToolCall(toolCallId);
               break;
             }
-            if (typeof toolObj.toolCallId === "string") {
-              manager.ui.onToolCall({
-                toolCallId: toolObj.toolCallId,
-                title: toolObj.title || toolObj.name,
-                kind: toolObj.kind,
-                status: toolObj.status,
-                locations: Array.isArray(toolObj.locations) ? toolObj.locations : undefined,
-              });
-            }
+            seenToolCalls.set(toolCallId, identity);
+            manager.ui.onToolCall({
+              toolCallId,
+              title: identity.title || identity.name,
+              kind: identity.kind,
+              status: toolObj.status,
+              locations: Array.isArray(toolObj.locations) ? toolObj.locations : undefined,
+            });
             break;
           }
           case "plan": {

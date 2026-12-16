@@ -149,65 +149,58 @@ function pickAllowPermission(params: AcpRequestPermissionParams): AcpRequestPerm
     : { outcome: { outcome: "cancelled" } };
 }
 
-/**
- * Check if an ACP tool call is an internal Pi MCP bridge step:
- * 1) `call_mcp_tool` targeting our local `pi` MCP server (Pi itself handles permissions),
- * 2) `read_file` reading `agy`'s generated schema JSON under `.../mcp/pi/...`, or
- * 3) `read_file` reading `agy`'s internal MCP offload/spill files under
- *    `.../brain/<id>/.system_generated/steps/...` (large MCP outputs and media).
- */
+type AcpToolCall = NonNullable<AcpRequestPermissionParams["toolCall"]>;
+
+function getToolCallInput(toolCall: AcpToolCall): Record<string, unknown> | undefined {
+  if (isRecord(toolCall.args)) return toolCall.args;
+  if (isRecord(toolCall.rawInput)) return toolCall.rawInput;
+  return undefined;
+}
+
+function getToolCallFilePath(toolCall: AcpToolCall): string | undefined {
+  const input = getToolCallInput(toolCall);
+  if (typeof input?.Path === "string") return input.Path;
+  if (typeof input?.path === "string") return input.path;
+  const path = toolCall.locations?.[0]?.path;
+  return typeof path === "string" ? path : undefined;
+}
+
+/** Internal bridge steps that can bypass ACP approval; Pi handles its own tool permissions. */
 export function isInternalPiMcpToolCall(
-  toolCall:
-    | {
-        name?: string;
-        kind?: string;
-        title?: string;
-        args?: unknown;
-        rawInput?: unknown;
-        locations?: Array<{ path?: string }>;
-      }
-    | undefined,
+  toolCall: AcpToolCall | undefined,
   bridgeServerName: string,
 ): boolean {
   if (!toolCall) return false;
-  const name = (toolCall.name || "").toLowerCase();
-  const kind = (toolCall.kind || "").toLowerCase();
-  const input = isRecord(toolCall.args)
-    ? toolCall.args
-    : isRecord(toolCall.rawInput)
-      ? toolCall.rawInput
-      : undefined;
-
-  if (name === "call_mcp_tool" || !name) {
-    const serverName =
-      typeof input?.ServerName === "string"
-        ? input.ServerName
-        : typeof input?.serverName === "string"
-          ? input.serverName
-          : undefined;
-    if (serverName === bridgeServerName) return true;
+  const name = toolCall.name?.toLowerCase();
+  if (name === "call_mcp_tool") {
+    const input = getToolCallInput(toolCall);
+    const serverName = typeof input?.ServerName === "string" ? input.ServerName : input?.serverName;
+    return serverName === bridgeServerName;
   }
+  if (name !== "read_file") return false;
 
+  const path = getToolCallFilePath(toolCall);
+  if (!path) return false;
+  const segments = path.split(/[/\\]+/);
+  return (
+    !segments.includes("..") &&
+    segments.some(
+      (segment, i) =>
+        segment === "mcp" && segments[i + 1] === bridgeServerName && !!segments[i + 2],
+    )
+  );
+}
+
+/** Hide agy's offloaded tool output reads in the widget, without bypassing approval. */
+export function isAgySpillFileRead(toolCall: AcpToolCall | undefined): boolean {
+  if (!toolCall) return false;
+  const name = toolCall.name?.toLowerCase();
   const isReadTool =
-    name === "read_file" || (!name && (kind === "read" || /^file\s/i.test(toolCall.title || "")));
-  if (isReadTool) {
-    const filePath =
-      typeof input?.Path === "string"
-        ? input.Path
-        : typeof input?.path === "string"
-          ? input.path
-          : toolCall.locations?.[0]?.path;
-    const escapedBridge = bridgeServerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    if (
-      filePath &&
-      (new RegExp(`[/\\\\]mcp[/\\\\]${escapedBridge}[/\\\\]`, "i").test(filePath) ||
-        /[/\\]brain[/\\][^/\\]+[/\\]\.system_generated[/\\]steps[/\\]/i.test(filePath))
-    ) {
-      return true;
-    }
-  }
-
-  return false;
+    name === "read_file" ||
+    (!name && (toolCall.kind?.toLowerCase() === "read" || /^file\s/i.test(toolCall.title || "")));
+  if (!isReadTool) return false;
+  const path = getToolCallFilePath(toolCall);
+  return !!path && /(?:^|[/\\])brain[/\\][^/\\]+[/\\]\.system_generated[/\\]steps[/\\]/i.test(path);
 }
 
 /**

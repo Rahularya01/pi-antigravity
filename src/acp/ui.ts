@@ -11,6 +11,7 @@ import type {
 
 const WIDGET_KEY = "antigravity-acp";
 const STATUS_KEY = "antigravity";
+const THINKING_MESSAGE = "Antigravity ACP thinking…";
 const MAX_VISIBLE_TOOLS = 6;
 const MAX_VISIBLE_PLAN = 4;
 
@@ -104,13 +105,7 @@ export class AcpUiBridge {
     this.tools.clear();
     this.planEntries = [];
     this.executedToolSummaries = [];
-    if (this.ctx?.hasUI) {
-      try {
-        this.ctx.ui.setWorkingMessage("Antigravity ACP thinking…");
-      } catch {
-        // ignore
-      }
-    }
+    this.setWorkingMessage(THINKING_MESSAGE);
   }
 
   onToolCall(params: {
@@ -139,6 +134,12 @@ export class AcpUiBridge {
       }
     }
     this.renderWidget();
+  }
+
+  removeToolCall(toolCallId: string): void {
+    if (!this.tools.delete(toolCallId)) return;
+    this.renderWidget();
+    if (this.tools.size === 0) this.setWorkingMessage(THINKING_MESSAGE);
   }
 
   onPlan(entries: Array<{ content: string; status?: string }> | undefined): void {
@@ -215,6 +216,15 @@ export class AcpUiBridge {
       return { outcome: { outcome: "selected", optionId: match.optionId } };
     } catch {
       return { outcome: { outcome: "cancelled" } };
+    }
+  }
+
+  private setWorkingMessage(message: string): void {
+    if (!this.ctx?.hasUI) return;
+    try {
+      this.ctx.ui.setWorkingMessage(message);
+    } catch {
+      // UI may be detached during shutdown.
     }
   }
 
