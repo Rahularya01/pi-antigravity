@@ -149,54 +149,58 @@ function pickAllowPermission(params: AcpRequestPermissionParams): AcpRequestPerm
     : { outcome: { outcome: "cancelled" } };
 }
 
-/**
- * Check if an ACP tool call is an internal Pi MCP bridge step:
- * 1) `call_mcp_tool` targeting our local `pi` MCP server (Pi itself handles permissions), or
- * 2) `read_file` reading `agy`'s generated schema JSON under `.../mcp/pi/...`.
- */
+type AcpToolCall = NonNullable<AcpRequestPermissionParams["toolCall"]>;
+
+function getToolCallInput(toolCall: AcpToolCall): Record<string, unknown> | undefined {
+  if (isRecord(toolCall.args)) return toolCall.args;
+  if (isRecord(toolCall.rawInput)) return toolCall.rawInput;
+  return undefined;
+}
+
+function getToolCallFilePath(toolCall: AcpToolCall): string | undefined {
+  const input = getToolCallInput(toolCall);
+  if (typeof input?.Path === "string") return input.Path;
+  if (typeof input?.path === "string") return input.path;
+  const path = toolCall.locations?.[0]?.path;
+  return typeof path === "string" ? path : undefined;
+}
+
+/** Internal bridge steps that can bypass ACP approval; Pi handles its own tool permissions. */
 export function isInternalPiMcpToolCall(
-  toolCall:
-    | {
-        name?: string;
-        title?: string;
-        args?: unknown;
-        rawInput?: unknown;
-        locations?: Array<{ path?: string }>;
-      }
-    | undefined,
+  toolCall: AcpToolCall | undefined,
   bridgeServerName: string,
 ): boolean {
   if (!toolCall) return false;
-  const name = (toolCall.name || "").toLowerCase();
-  const input = isRecord(toolCall.args)
-    ? toolCall.args
-    : isRecord(toolCall.rawInput)
-      ? toolCall.rawInput
-      : undefined;
-
+  const name = toolCall.name?.toLowerCase();
   if (name === "call_mcp_tool") {
-    const serverName =
-      typeof input?.ServerName === "string"
-        ? input.ServerName
-        : typeof input?.serverName === "string"
-          ? input.serverName
-          : undefined;
-    if (serverName === bridgeServerName) return true;
+    const input = getToolCallInput(toolCall);
+    const serverName = typeof input?.ServerName === "string" ? input.ServerName : input?.serverName;
+    return serverName === bridgeServerName;
   }
+  if (name !== "read_file") return false;
 
-  if (name === "read_file") {
-    const filePath =
-      typeof input?.Path === "string"
-        ? input.Path
-        : typeof input?.path === "string"
-          ? input.path
-          : toolCall.locations?.[0]?.path;
-    if (filePath && new RegExp(`[/\\\\]mcp[/\\\\]${bridgeServerName}[/\\\\]`, "i").test(filePath)) {
-      return true;
-    }
-  }
+  const path = getToolCallFilePath(toolCall);
+  if (!path) return false;
+  const segments = path.split(/[/\\]+/);
+  return (
+    !segments.includes("..") &&
+    segments.some(
+      (segment, i) =>
+        segment === "mcp" && segments[i + 1] === bridgeServerName && !!segments[i + 2],
+    )
+  );
+}
 
-  return false;
+/** Hide agy's offloaded tool output reads in the widget, without bypassing approval. */
+export function isAgySpillFileRead(toolCall: AcpToolCall | undefined): boolean {
+  if (!toolCall) return false;
+  const name = toolCall.name?.toLowerCase();
+  const isReadTool =
+    name === "read_file" ||
+    (!name && (toolCall.kind?.toLowerCase() === "read" || /^file\s/i.test(toolCall.title || "")));
+  if (!isReadTool) return false;
+  const path = getToolCallFilePath(toolCall);
+  return !!path && /(?:^|[/\\])brain[/\\][^/\\]+[/\\]\.system_generated[/\\]steps[/\\]/i.test(path);
 }
 
 /**
@@ -360,17 +364,22 @@ export class AcpSessionManager {
       }
     }
 
+    const systemAppend = buildPiToolsSystemPromptAppend(piTools);
+    const metaPayload = systemAppend
+      ? { _meta: { antigravity: { systemPrompt: { append: systemAppend } } } }
+      : {};
+
     // Try resuming an existing persisted ACP session when requested.
     if (options.resumeSessionId) {
       try {
         const loaded = await client.loadSession(
-          { sessionId: options.resumeSessionId, cwd, mcpServers },
+          { sessionId: options.resumeSessionId, cwd, mcpServers, ...metaPayload },
           options.signal,
         );
         this.sessionId = loaded.sessionId || options.resumeSessionId;
         this.sessionCwd = cwd;
         this.bridgedToolsSignature = toolsSignature;
-        this.ingestSessionMeta(loaded.models?.availableModels, loaded.configOptions, loaded._meta);
+        this.ingestSessionMeta(loaded.models, loaded.configOptions, loaded._meta);
         if (loaded.modes?.currentModeId) {
           this.absorbServerMode(loaded.modes.currentModeId);
         }
@@ -382,14 +391,11 @@ export class AcpSessionManager {
       }
     }
 
-    const systemAppend = buildPiToolsSystemPromptAppend(piTools);
     const created = await client.newSession(
       {
         cwd,
         mcpServers,
-        ...(systemAppend
-          ? { _meta: { antigravity: { systemPrompt: { append: systemAppend } } } }
-          : {}),
+        ...metaPayload,
       },
       options.signal,
     );
@@ -397,7 +403,7 @@ export class AcpSessionManager {
     this.sessionCwd = cwd;
     this.bridgedToolsSignature = toolsSignature;
     this.syncedUserTurns = 0;
-    this.ingestSessionMeta(created.models?.availableModels, created.configOptions, created._meta);
+    this.ingestSessionMeta(created.models, created.configOptions, created._meta);
     await this.applyModeToSession(client, this.sessionId, this.mode, options.signal);
     this.onSessionIdChanged?.(this.sessionId, cwd);
     this.updateStatusBadge();
@@ -611,12 +617,15 @@ export class AcpSessionManager {
   }
 
   private ingestSessionMeta(
-    availableModels?: AcpModelInfo[],
+    models?: { availableModels?: AcpModelInfo[]; currentModelId?: string },
     configOptions?: AcpConfigOption[],
     meta?: Record<string, unknown>,
   ): void {
-    if (availableModels && availableModels.length > 0) {
-      this.availableModels = availableModels;
+    if (models?.availableModels && models.availableModels.length > 0) {
+      this.availableModels = models.availableModels;
+    }
+    if (models?.currentModelId && !this.currentModelId) {
+      this.currentModelId = models.currentModelId;
     }
     if (configOptions) {
       this.ingestConfigOptions(configOptions);

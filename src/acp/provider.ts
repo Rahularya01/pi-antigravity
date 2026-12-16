@@ -30,6 +30,7 @@ import { isRecord, sanitizeText } from "../utils/util.js";
 import type { IncomingPiToolCall, McpToolCallResult } from "./mcp-bridge.js";
 import type { AcpPromptBlock, AcpPromptUsage, AcpSessionUpdate } from "./protocol.js";
 import {
+  isAgySpillFileRead,
   isInternalPiMcpToolCall,
   type AcpSessionManager,
   type ActiveAcpTurnController,
@@ -38,7 +39,6 @@ import {
 
 const MAX_HANDOFF_CHARS = 12_000;
 const MAX_HANDOFF_MSG_CHARS = 1_500;
-const TOOL_BATCH_COALESCE_MS = 35;
 
 function extractPiTools(context: Context): Tool[] {
   const getCurrentTools = (piAi as { getCurrentTools?: (messages: unknown) => Tool[] })
@@ -226,7 +226,14 @@ export function streamAntigravityAcp(
       | { kind: "thinking"; index: number; block: ThinkingContent }
       | { kind: "text"; index: number; block: TextContent }
       | undefined;
+    let streamStarted = false;
     let streamFinished = false;
+
+    const ensureStreamStarted = () => {
+      if (streamStarted || streamFinished) return;
+      streamStarted = true;
+      stream.push({ type: "start", partial: output });
+    };
 
     const closeActiveBlock = () => {
       if (!activeBlock) return;
@@ -397,7 +404,7 @@ export function streamAntigravityAcp(
           setLastEndpoint("acp://agy");
           manager.setActiveTurnSignal(options?.signal);
           manager.ui.beginTurn();
-          stream.push({ type: "start", partial: output });
+          ensureStreamStarted();
 
           const waitPromise = new Promise<void>((resolve) => {
             resolveTurnWait = resolve;
@@ -452,6 +459,9 @@ export function streamAntigravityAcp(
         throw new Error("Antigravity ACP requires a user message to send.");
       }
 
+      // Mount Pi's streaming reply immediately before session setup or RPC sync.
+      ensureStreamStarted();
+
       // If history shrank or branched relative to what ACP has seen, reset ACP session.
       if (manager.syncedTurnCount > 0 && userTurnCount <= manager.syncedTurnCount) {
         await manager.resetSession();
@@ -489,22 +499,22 @@ export function streamAntigravityAcp(
         }
       }
 
-      stream.push({ type: "start", partial: output });
-
       // Build the multi-turn ACP controller that bridges Pi MCP tool calls cleanly.
       const suspendedCalls = new Map<string, IncomingPiToolCall>();
+      const hiddenToolCallIds = new Set<string>();
+      const seenToolCalls = new Map<string, { name?: string; kind?: string; title?: string }>();
       let currentSink: ActiveAcpTurnSink | undefined;
       let queuedCalls: IncomingPiToolCall[] = [];
-      let batchTimer: ReturnType<typeof setTimeout> | undefined;
+      let batchImmediate: ReturnType<typeof setImmediate> | undefined;
       let completedResult: { stopReason?: string; usage?: AcpPromptUsage } | undefined;
       let completedError: { error: Error; aborted: boolean } | undefined;
       let cancelled = false;
       let cleanedUp = false;
 
       const flushToolBatch = () => {
-        if (batchTimer) {
-          clearTimeout(batchTimer);
-          batchTimer = undefined;
+        if (batchImmediate) {
+          clearImmediate(batchImmediate);
+          batchImmediate = undefined;
         }
         if (queuedCalls.length === 0 || !currentSink) return;
         const batch = queuedCalls;
@@ -515,9 +525,9 @@ export function streamAntigravityAcp(
       const cleanupTurn = () => {
         if (cleanedUp) return;
         cleanedUp = true;
-        if (batchTimer) {
-          clearTimeout(batchTimer);
-          batchTimer = undefined;
+        if (batchImmediate) {
+          clearImmediate(batchImmediate);
+          batchImmediate = undefined;
         }
         unsubUpdates();
         manager.mcpBridge.setToolCallHandler(undefined);
@@ -594,19 +604,37 @@ export function streamAntigravityAcp(
               rawInput?: unknown;
               locations?: Array<{ path?: string; line?: number }>;
             };
-            // Hide internal Pi MCP schema reads & bridge calls so Pi's native tool UI is the single source of truth.
-            if (isInternalPiMcpToolCall(toolObj, manager.mcpBridge.name)) {
+            const { toolCallId } = toolObj;
+            if (typeof toolCallId !== "string" || hiddenToolCallIds.has(toolCallId)) break;
+
+            // Sparse updates can reveal the path only after the call has appeared in the widget.
+            const prior =
+              update.sessionUpdate === "tool_call_update"
+                ? seenToolCalls.get(toolCallId)
+                : undefined;
+            const identity = {
+              name: toolObj.name ?? prior?.name,
+              kind: toolObj.kind ?? prior?.kind,
+              title: toolObj.title ?? prior?.title,
+            };
+            const mergedToolObj = { ...toolObj, ...identity };
+            if (
+              isInternalPiMcpToolCall(mergedToolObj, manager.mcpBridge.name) ||
+              isAgySpillFileRead(mergedToolObj)
+            ) {
+              hiddenToolCallIds.add(toolCallId);
+              seenToolCalls.delete(toolCallId);
+              manager.ui.removeToolCall(toolCallId);
               break;
             }
-            if (typeof toolObj.toolCallId === "string") {
-              manager.ui.onToolCall({
-                toolCallId: toolObj.toolCallId,
-                title: toolObj.title || toolObj.name,
-                kind: toolObj.kind,
-                status: toolObj.status,
-                locations: Array.isArray(toolObj.locations) ? toolObj.locations : undefined,
-              });
-            }
+            seenToolCalls.set(toolCallId, identity);
+            manager.ui.onToolCall({
+              toolCallId,
+              title: identity.title || identity.name,
+              kind: identity.kind,
+              status: toolObj.status,
+              locations: Array.isArray(toolObj.locations) ? toolObj.locations : undefined,
+            });
             break;
           }
           case "plan": {
@@ -627,8 +655,8 @@ export function streamAntigravityAcp(
         }
         suspendedCalls.set(call.id, call);
         queuedCalls.push(call);
-        if (!batchTimer && currentSink) {
-          batchTimer = setTimeout(flushToolBatch, TOOL_BATCH_COALESCE_MS);
+        if (!batchImmediate && currentSink) {
+          batchImmediate = setImmediate(flushToolBatch);
         }
       });
 

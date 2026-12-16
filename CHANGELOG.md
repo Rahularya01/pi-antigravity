@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **ACP tool bridge IDs, inline schemas, and spill-file hiding:** Use UUID-based `pi_acp_<uuid>` tool call IDs to prevent collisions across turns and restarts, embed compact Pi tool parameter schemas in the ACP system prompt append (preferring Pi's `web_search` tool when bridged) and pass `_meta` on `session/load`, emit `start` immediately with `setImmediate` tool-batch coalescing, and hide internal `agy` MCP spill-file reads from the ACP tool widget.
+
 ## [0.17.0] - 2026-12-11
 
 ### Added

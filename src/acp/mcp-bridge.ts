@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { JsonObject, Tool } from "@earendil-works/pi-ai";
 import { isRecord } from "../utils/util.js";
@@ -75,7 +75,6 @@ export class PiMcpToolBridge {
   private port?: number;
   private tools: Tool[] = [];
   private callHandler?: PiToolCallHandler;
-  private nextCallSeq = 1;
   private readonly pendingCalls = new Map<string, IncomingPiToolCall>();
 
   constructor(serverName = "pi") {
@@ -295,7 +294,7 @@ export class PiMcpToolBridge {
         return;
       }
 
-      const callId = `pi_acp_call_${this.nextCallSeq++}`;
+      const callId = `pi_acp_${randomUUID()}`;
       try {
         const result = await new Promise<McpToolCallResult>((resolve, reject) => {
           const timer = setTimeout(() => {
@@ -362,21 +361,117 @@ export function filterPiToolsForAcpBridge(tools: readonly Tool[]): Tool[] {
   return tools.filter((tool) => !ACP_NATIVE_EQUIVALENT_PI_TOOLS.has(tool.name));
 }
 
+const MAX_TOOL_SCHEMA_SUMMARY_CHARS = 320;
+
+function formatSchemaValueType(node: unknown, depth: number): string {
+  if (!isRecord(node)) return "unknown";
+  if (Array.isArray(node.allOf) || typeof node.$ref === "string") return "...";
+  if (node.const !== undefined) return JSON.stringify(node.const);
+  if (Array.isArray(node.enum) && node.enum.length > 0) {
+    const values = node.enum.slice(0, 8).map((value) => JSON.stringify(value));
+    if (node.enum.length > 8) values.push("...");
+    return values.join(" | ");
+  }
+  const union = Array.isArray(node.anyOf)
+    ? node.anyOf
+    : Array.isArray(node.oneOf)
+      ? node.oneOf
+      : undefined;
+  if (union) {
+    if (depth >= 2 || union.length === 0) return "...";
+    const branches = union.slice(0, 5).map((branch) => formatSchemaValueType(branch, depth + 1));
+    if (union.length > 5) branches.push("...");
+    return branches.join(" | ");
+  }
+  if (node.type === "array") {
+    if (Array.isArray(node.items)) return "Array<...>";
+    return isRecord(node.items)
+      ? `Array<${formatSchemaValueType(node.items, depth + 1)}>`
+      : "unknown[]";
+  }
+  if (isRecord(node.properties)) {
+    return depth < 2 ? formatSchemaObject(node, depth + 1) : "{ ... }";
+  }
+  if (isRecord(node.patternProperties) || isRecord(node.additionalProperties)) return "{ ... }";
+  if (typeof node.type === "string") return node.type;
+  if (Array.isArray(node.type)) return node.type.map(String).join(" | ");
+  return "unknown";
+}
+
+function formatSchemaObject(schema: Record<string, unknown>, depth: number): string {
+  const props = isRecord(schema.properties) ? schema.properties : {};
+  const keys = Object.keys(props);
+  if (keys.length === 0) {
+    if (
+      depth === 0 &&
+      (Array.isArray(schema.anyOf) ||
+        Array.isArray(schema.oneOf) ||
+        Array.isArray(schema.allOf) ||
+        typeof schema.$ref === "string")
+    ) {
+      return formatSchemaValueType(schema, 0);
+    }
+    return "{}";
+  }
+  const required = new Set(
+    Array.isArray(schema.required)
+      ? schema.required.filter((k): k is string => typeof k === "string")
+      : [],
+  );
+  const parts = keys.map((key) => {
+    const opt = required.has(key) ? "" : "?";
+    return `${key}${opt}: ${formatSchemaValueType(props[key], depth)}`;
+  });
+  return `{ ${parts.join(", ")} }`;
+}
+
+function summarizeToolParameters(parameters: unknown): string {
+  const formatted = formatSchemaObject(toJsonSchema(parameters), 0);
+  if (formatted.length <= MAX_TOOL_SCHEMA_SUMMARY_CHARS) return formatted;
+  return `${formatted.slice(0, MAX_TOOL_SCHEMA_SUMMARY_CHARS - 5)}... }`;
+}
+
 /**
  * Build the `_meta.antigravity.systemPrompt.append` text that instructs `agy acp`
  * to execute coding/URL/custom tasks through Pi's native tools on the `pi`
  * MCP server, while using its built-in `search_web` and `image-generator` directly
  * to avoid nested ACP session token overhead.
+ *
+ * Embedding compact parameter signatures upfront lets `agy` invoke `call_mcp_tool`
+ * directly on the first step without spending extra hidden rounds reading
+ * `mcp/pi/*.json` lazy tool schema files.
  */
 export function buildPiToolsSystemPromptAppend(tools: readonly Tool[]): string | undefined {
   const bridged = filterPiToolsForAcpBridge(tools);
   if (bridged.length === 0) return undefined;
-  const names = bridged.map((t) => t.name);
+  const bridgedNames = new Set(bridged.map((tool) => tool.name));
+  const hasPiWebSearch = bridgedNames.has("web_search");
+  const schemaLines = bridged.map(
+    (tool) => `- ${tool.name}: ${summarizeToolParameters(tool.parameters)}`,
+  );
+  const preferExamples = [
+    "read",
+    "write",
+    "edit",
+    "bash",
+    "grep",
+    "find",
+    "ls",
+    ...(hasPiWebSearch ? ["web_search", "fetch_content"] : ["read_url_content"]),
+  ]
+    .map((name) => `\`${name}\``)
+    .join(", ");
+  const webAndImageLine = hasPiWebSearch
+    ? 'For web search, ALWAYS use Pi\'s `web_search` tool via `call_mcp_tool(ServerName="pi", ToolName="web_search", ...)` instead of your built-in `search_web` tool so searches render natively in Pi. For image generation, use your own built-in `image-generator` subagent directly instead of spawning nested MCP calls.'
+    : "For web search and image generation, use your own built-in `search_web` tool and `image-generator` subagent directly instead of spawning nested MCP calls.";
   return [
     "You are running inside Pi Coding Agent.",
-    `Pi provides its native tools on the MCP server named "pi": ${names.join(", ")}.`,
-    'ALWAYS prefer calling these Pi tools via `call_mcp_tool` with `ServerName: "pi"` instead of your built-in file or shell tools whenever a matching Pi tool is available (for example, use Pi `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `read_url_content`).',
-    "For web search and image generation, use your own built-in `search_web` tool and `image-generator` subagent directly instead of spawning nested MCP calls.",
-    "This ensures Pi executes coding tools natively with the user's extensions, hooks, diffs, and UI without extra session overhead.",
+    'Pi provides its native tools on the MCP server named "pi" with these Arguments schemas:',
+    ...schemaLines,
+    `ALWAYS prefer calling these Pi tools via \`call_mcp_tool\` with \`ServerName: "pi"\` instead of your built-in file, shell, or web tools whenever a matching Pi tool is available (for example, use Pi ${preferExamples}).`,
+    'Invoke `call_mcp_tool(ServerName="pi", ToolName="<tool>", Arguments={...})` directly from the parameter schemas above without first calling `read_file` on `mcp/pi/*.json` (only read `mcp/pi/<tool>.json` if a schema above contains `...`).',
+    "If an MCP tool output exceeds inline limits and is saved to `.system_generated/steps/*/output.txt`, inspect bounded ranges (`limit <= 160` or `head`/`cut`) rather than reading the entire large file back in one MCP call.",
+    webAndImageLine,
+    "This ensures Pi executes tools natively with the user's extensions, hooks, diffs, and UI without extra session overhead.",
   ].join("\n");
 }
