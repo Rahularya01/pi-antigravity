@@ -172,7 +172,22 @@ function applyAcpUsage(
   contextUsed?: number,
   modelRounds = 1,
 ): void {
-  if (!usage) return;
+  const used =
+    typeof contextUsed === "number" && Number.isFinite(contextUsed) ? Math.round(contextUsed) : 0;
+  const hasContextUsed = used > 0;
+  if (!usage) {
+    if (hasContextUsed) {
+      output.usage = {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: used,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      };
+    }
+    return;
+  }
   let input = usage.inputTokens ?? 0;
   let outputTokens = (usage.outputTokens ?? 0) + (usage.thoughtTokens ?? 0);
   let cacheRead = usage.cachedReadTokens ?? 0;
@@ -197,19 +212,16 @@ function applyAcpUsage(
   // Normalize whenever Pi saw multiple tool rounds OR whenever cumulative prompt
   // tokens exceed the live `usage_update.used` fill (e.g., when `agy` runs
   // built-in tools like `search_web` without yielding a Pi MCP tool round).
-  const hasContextUsed =
-    typeof contextUsed === "number" && Number.isFinite(contextUsed) && contextUsed > 0;
   const rounds = Math.max(1, modelRounds);
-  const cumulativeExceedsContext = hasContextUsed && rawPrompt > contextUsed;
+  const cumulativeExceedsContext = hasContextUsed && rawPrompt > used;
   if (rounds > 1 || cumulativeExceedsContext) {
-    const effectiveRounds =
-      hasContextUsed && rawPrompt > contextUsed
-        ? Math.max(rounds, Math.round(rawPrompt / contextUsed))
-        : rounds;
+    const effectiveRounds = cumulativeExceedsContext
+      ? Math.max(rounds, Math.round(rawPrompt / used))
+      : rounds;
     outputTokens = Math.round(outputTokens / effectiveRounds);
     if (hasContextUsed) {
-      outputTokens = Math.min(outputTokens, Math.floor(contextUsed * 0.5));
-      const targetPrompt = Math.max(0, contextUsed - outputTokens);
+      outputTokens = Math.min(outputTokens, Math.floor(used * 0.5));
+      const targetPrompt = Math.max(0, used - outputTokens);
       if (rawPrompt > 0) {
         const scale = targetPrompt / rawPrompt;
         input = Math.round(input * scale);
@@ -226,7 +238,7 @@ function applyAcpUsage(
       } else {
         cacheRead = targetPrompt;
       }
-      totalTokens = input + outputTokens + cacheRead + cacheWrite;
+      totalTokens = used;
     } else if (rawPrompt > 0) {
       input = Math.round(input / effectiveRounds);
       cacheRead = Math.round(cacheRead / effectiveRounds);
@@ -235,6 +247,30 @@ function applyAcpUsage(
     } else {
       totalTokens = outputTokens;
     }
+  } else if (hasContextUsed && totalTokens > used) {
+    // Cap live context fill without rescaling the single-round token counts.
+    totalTokens = used;
+  }
+
+  if (hasContextUsed && totalTokens === 0) {
+    totalTokens = used;
+  }
+
+  // Pi detects silent overflow from input + cacheRead, not totalTokens.
+  const cw = model.contextWindow;
+  if (hasContextUsed && rawPrompt > 0 && cw > 0 && used > cw) {
+    const need = cw + 1 - (input + cacheRead);
+    if (need > 0) {
+      const fromWrite = Math.min(cacheWrite, need);
+      cacheWrite -= fromWrite;
+      outputTokens -= Math.min(outputTokens, need - fromWrite);
+      if (cacheRead > 0 || input === 0) {
+        cacheRead += need;
+      } else {
+        input += need;
+      }
+    }
+    totalTokens = used;
   }
 
   output.usage = {

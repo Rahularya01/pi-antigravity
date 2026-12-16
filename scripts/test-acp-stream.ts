@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import type { Api, Context, Model, Tool } from "@earendil-works/pi-ai";
+import {
+  isContextOverflow,
+  type Api,
+  type Context,
+  type Model,
+  type Tool,
+} from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   AcpSessionManager,
@@ -302,6 +308,22 @@ try {
 
 assert.equal(manager.getSnapshot().alive, false);
 
+const overflowCases = {
+  OVERFLOW_WITH_CACHE_WRITE: {
+    used: 215_000,
+    usage: {
+      inputTokens: 20_000,
+      cachedReadTokens: 600_000,
+      cachedWriteTokens: 300_000,
+      outputTokens: 40_000,
+    },
+  },
+  OVERFLOW_WITH_LONG_OUTPUT: {
+    used: 210_000,
+    usage: { inputTokens: 600_000, outputTokens: 240_000 },
+  },
+};
+
 // 5. End-to-end Pi MCP tool loop bridge:
 //    Mock ACP server receives `mcpServers: [{ type: "http", name: "pi", url, headers }]`,
 //    calls `tools/call` on Pi's loopback MCP server mid-prompt, Pi executes the tool natively
@@ -309,6 +331,7 @@ assert.equal(manager.getSnapshot().alive, false);
 const MCP_TOOL_SERVER = `
 let buf = "";
 let piServer = null;
+const overflowCases = ${JSON.stringify(overflowCases)};
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 
 async function callPiMcp(method, params, id) {
@@ -356,15 +379,16 @@ process.stdin.on("data", (chunk) => {
           params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hasRead=" + hasRead + ";content=" + toolText } } },
         });
         const promptText = (msg.params.prompt || []).map((p) => p.text || "").join("\\n");
+        const overflow = overflowCases[promptText];
         if (!promptText.includes("NO_USAGE_UPDATE")) {
           send({
             jsonrpc: "2.0", method: "session/update",
-            params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 280000, size: 1048576 } },
+            params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: overflow?.used ?? 280000, size: overflow ? 200000 : 1048576 } },
           });
         }
         send({
           jsonrpc: "2.0", id: msg.id,
-          result: { stopReason: "end_turn", usage: { inputTokens: 136000, cachedReadTokens: 3400000, outputTokens: 20000, thoughtTokens: 320000, totalTokens: 3876000 } },
+          result: { stopReason: "end_turn", usage: overflow?.usage ?? { inputTokens: 136000, cachedReadTokens: 3400000, outputTokens: 20000, thoughtTokens: 320000, totalTokens: 3876000 } },
         });
       })().catch((err) => {
         send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: String(err) } });
@@ -466,6 +490,7 @@ try {
   // while raw per-turn counts still drive cost calculation.
   assert.equal(turn2Res.usage.totalTokens, 280000);
   assert.ok(turn2Res.usage.input + turn2Res.usage.cacheRead <= 280000);
+  assert.equal(isContextOverflow(turn2Res, 1_048_576), false);
   assert.ok(
     turn2Res.usage.cacheRead > turn2Res.usage.input * 10,
     "proportional scaling preserves cache-read dominance",
@@ -514,6 +539,48 @@ try {
     bridgeManager,
   ).result();
   assert.equal(noUpdateTurn2Res.usage.totalTokens, Math.round(3876000 / 2));
+
+  // Two-round usage above the window still signals overflow, even when cache
+  // writes or long output leave the normalized input + cache read below it.
+  const overflowModel = { ...pricedModel, contextWindow: 200_000 };
+  for (const [prompt, { used }] of Object.entries(overflowCases)) {
+    const ctx: Context = {
+      tools: piTools,
+      messages: [{ role: "user", content: prompt, timestamp: 1 }],
+    };
+    const toolRound = await streamAntigravityAcp(
+      overflowModel,
+      ctx,
+      undefined,
+      bridgeManager,
+    ).result();
+    const toolCall = toolRound.content.find((b) => b.type === "toolCall");
+    assert.ok(toolCall && toolCall.type === "toolCall");
+    const res = await streamAntigravityAcp(
+      overflowModel,
+      {
+        ...ctx,
+        messages: [
+          ...ctx.messages,
+          toolRound,
+          {
+            role: "toolResult",
+            toolCallId: toolCall.id,
+            toolName: toolCall.name,
+            content: [{ type: "text", text: "ok" }],
+            isError: false,
+            timestamp: 2,
+          },
+        ],
+      },
+      undefined,
+      bridgeManager,
+    ).result();
+    const promptTokens = res.usage.input + res.usage.cacheRead;
+    assert.equal(res.usage.totalTokens, used, prompt);
+    assert.ok(promptTokens > overflowModel.contextWindow && promptTokens <= used, prompt);
+    assert.equal(isContextOverflow(res, overflowModel.contextWindow), true, prompt);
+  }
 } finally {
   await bridgeManager.shutdown();
 }
@@ -537,10 +604,32 @@ process.stdin.on("data", (chunk) => {
       send({ jsonrpc: "2.0", id: msg.id, result: {} });
     } else if (msg.method === "session/prompt") {
       const sid = msg.params.sessionId;
+      const promptText = (msg.params.prompt || []).map((p) => p.text || "").join("\\n");
+      let used = 233540;
+      let usage = {
+        inputTokens: 150000,
+        cachedReadTokens: 9600000,
+        outputTokens: 30000,
+        thoughtTokens: 60000,
+        totalTokens: 9840000,
+      };
+      if (promptText === "MISSING_USAGE") {
+        used = 54_321;
+        usage = undefined;
+      } else if (promptText === "SINGLE_ROUND_USAGE") {
+        used = 100_000;
+        usage = {
+          inputTokens: 10_000,
+          cachedReadTokens: 80_000,
+          outputTokens: 10_000,
+          thoughtTokens: 20_000,
+          totalTokens: 120_000,
+        };
+      }
       send({
         jsonrpc: "2.0",
         method: "session/update",
-        params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 233540, size: 1048576 } },
+        params: { sessionId: sid, update: { sessionUpdate: "usage_update", used, size: 1048576 } },
       });
       send({
         jsonrpc: "2.0",
@@ -550,16 +639,7 @@ process.stdin.on("data", (chunk) => {
       send({
         jsonrpc: "2.0",
         id: msg.id,
-        result: {
-          stopReason: "end_turn",
-          usage: {
-            inputTokens: 150000,
-            cachedReadTokens: 9600000,
-            outputTokens: 30000,
-            thoughtTokens: 60000,
-            totalTokens: 9840000,
-          },
-        },
+        result: { stopReason: "end_turn", usage },
       });
     }
   }
@@ -582,6 +662,35 @@ try {
   assert.ok(builtinRes.usage.cacheRead > 200000);
   const expectedBuiltinCost = (150000 * 2 + 9600000 * 0.2 + 90000 * 12) / 1_000_000;
   assert.ok(Math.abs(builtinRes.usage.cost.total - expectedBuiltinCost) < 1e-6);
+
+  const missingUsageRes = await streamAntigravityAcp(
+    pricedModel,
+    { messages: [{ role: "user", content: "MISSING_USAGE", timestamp: 1 }] },
+    undefined,
+    builtinUsageManager,
+  ).result();
+  assert.deepEqual(missingUsageRes.usage, {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 54_321,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  });
+  assert.equal(isContextOverflow(missingUsageRes, pricedModel.contextWindow), false);
+
+  const singleRoundRes = await streamAntigravityAcp(
+    pricedModel,
+    { messages: [{ role: "user", content: "SINGLE_ROUND_USAGE", timestamp: 1 }] },
+    undefined,
+    builtinUsageManager,
+  ).result();
+  assert.equal(singleRoundRes.usage.totalTokens, 100_000);
+  assert.equal(singleRoundRes.usage.input, 10_000);
+  assert.equal(singleRoundRes.usage.cacheRead, 80_000);
+  assert.equal(singleRoundRes.usage.output, 30_000);
+  const expectedSingleRoundCost = (10_000 * 2 + 80_000 * 0.2 + 30_000 * 12) / 1_000_000;
+  assert.ok(Math.abs(singleRoundRes.usage.cost.total - expectedSingleRoundCost) < 1e-6);
 } finally {
   await builtinUsageManager.shutdown();
 }
