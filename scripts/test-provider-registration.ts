@@ -3,7 +3,12 @@ import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, AssistantMessageEventStream, Context, Model } from "@earendil-works/pi-ai";
-import { ACP_AUTH_SENTINEL } from "../src/acp/index.js";
+import {
+  ACP_AUTH_SENTINEL,
+  AcpClient,
+  AcpSessionManager,
+  streamAntigravityAcp,
+} from "../src/acp/index.js";
 import registerImage from "../src/features/generate-image.js";
 import registerSearch from "../src/features/google-search.js";
 import registerFetch from "../src/features/read-url-content.js";
@@ -313,6 +318,11 @@ let buf = "";
 let seq = 0;
 let slowClose = false;
 const dir = ${JSON.stringify(dir)};
+if (process.argv.includes("--ignore-sigterm")) {
+  process.on("SIGTERM", () => {});
+  setInterval(() => {}, 1000);
+  writeFileSync(join(dir, "marker-resistant-" + process.pid), String(process.pid));
+}
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 process.stdin.on("data", (chunk) => {
   buf += chunk.toString("utf8");
@@ -330,7 +340,8 @@ process.stdin.on("data", (chunk) => {
       send({ jsonrpc: "2.0", id: msg.id, result: {} });
     } else if (msg.method === "session/close") {
       if (slowClose) {
-        setTimeout(() => send({ jsonrpc: "2.0", id: msg.id, result: {} }), 150);
+        writeFileSync(join(dir, "marker-closing-" + process.pid), String(process.pid));
+        setTimeout(() => send({ jsonrpc: "2.0", id: msg.id, result: {} }), 1000);
       } else {
         send({ jsonrpc: "2.0", id: msg.id, result: {} });
       }
@@ -341,7 +352,7 @@ process.stdin.on("data", (chunk) => {
         writeFileSync(join(dir, "marker-stall" + stall[1] + "-" + process.pid), String(process.pid));
         // Deliberately stall until shutdown.
       } else {
-        slowClose = true;
+        slowClose = text.includes("NORMAL_ONE_SHOT");
         send({
           jsonrpc: "2.0",
           method: "session/update",
@@ -365,10 +376,13 @@ process.stdin.on("data", (chunk) => {
   let provConfig: RegisteredConfig | undefined;
   const trackedPids = new Set<number>();
 
-  const waitForMarkerPid = async (prefix: string, timeoutMs = 5000): Promise<number> => {
-    const deadline = Date.now() + timeoutMs;
+  const waitForMarkerPid = async (prefix: string, expectedPid?: number): Promise<number> => {
+    const exactMarker = expectedPid === undefined ? undefined : `${prefix}${expectedPid}`;
+    const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
-      const match = readdirSync(dir).find((name) => name.startsWith(prefix));
+      const match = readdirSync(dir).find((name) =>
+        exactMarker ? name === exactMarker : name.startsWith(prefix),
+      );
       if (match) {
         const pid = Number(match.slice(prefix.length));
         if (Number.isInteger(pid) && pid > 0) {
@@ -483,21 +497,91 @@ process.stdin.on("data", (chunk) => {
     trackedPids.add(normalPid);
     assert.notEqual(normalPid, helperPid);
 
-    // Yield so the normal one-shot's finally block initiates disposeOneShot().
-    await new Promise((resolve) => setImmediate(resolve));
-
+    await waitForMarkerPid("marker-closing-", normalPid);
+    assert.equal(isPidAlive(normalPid), true, "normal one-shot must still be closing");
     await raceTimeout(
       Promise.resolve(handlers.get("session_shutdown")?.({})),
       "session_shutdown",
     );
+    assert.equal(isPidAlive(normalPid), false, "normal one-shot must exit before shutdown returns");
 
     const stall2Result = await raceTimeout(stall2Stream.result(), "stalled one-shot result");
     assert.equal(stall2Result.stopReason, "aborted");
     await raceTimeout(stall1Stream.result(), "stalled helper result");
 
     await waitForPidExit(oneShotStallPid);
-    await waitForPidExit(normalPid);
     await waitForPidExit(helperPid);
+    console.log("provider registration: one-shot helper shutdown tracking passed");
+
+    // Hold a forced-fresh reset in closeSession until the manager has shut down.
+    let factoryCalls = 0;
+    let signalCloseStarted!: () => void;
+    const closeStarted = new Promise<void>((resolve) => {
+      signalCloseStarted = resolve;
+    });
+    let releaseClose!: () => void;
+    const pendingClose = new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+    const manager = new AcpSessionManager({
+      clientOptions: { binary: fakeAgy, args: [] },
+      clientFactory: (options) => {
+        const client = new AcpClient(options);
+        if (++factoryCalls === 1) {
+          client.closeSession = () => {
+            signalCloseStarted();
+            return pendingClose;
+          };
+        }
+        return client;
+      },
+    });
+    const call = (forceFreshSession = false) =>
+      streamAntigravityAcp(
+        model,
+        { messages: [{ role: "user", content: "Hello", timestamp: 1 }] },
+        undefined,
+        manager,
+        { cwd: dir, forceFreshSession },
+      ).result();
+
+    try {
+      assert.equal((await raceTimeout(call(), "initial manager call")).stopReason, "stop");
+      assert.equal(factoryCalls, 1);
+
+      const freshResult = call(true);
+      await raceTimeout(closeStarted, "forced-fresh session close");
+      const [aborted] = await raceTimeout(
+        Promise.all([freshResult, manager.shutdown().finally(releaseClose)]),
+        "forced-fresh shutdown",
+      );
+      assert.equal(aborted.stopReason, "aborted");
+      assert.equal(factoryCalls, 1, "the pending reset must not spawn a new process after shutdown");
+      assert.equal(manager.getSnapshot().alive, false);
+
+      assert.equal((await raceTimeout(call(), "post-shutdown manager call")).stopReason, "stop");
+      assert.equal(factoryCalls, 2, "a later call must be able to start a new process");
+    } finally {
+      releaseClose();
+      await manager.shutdown();
+    }
+    console.log("provider registration: forced-fresh shutdown generation passed");
+
+    // SIGTERM cannot stop this child; both callers must wait for SIGKILL exit confirmation.
+    const client = new AcpClient({ binary: fakeAgy, args: ["--ignore-sigterm"], cwd: dir });
+    try {
+      await raceTimeout(client.start(), "SIGTERM-resistant child start");
+      const pid = await waitForMarkerPid("marker-resistant-");
+      await Promise.all(
+        [client.stop(), client.stop()].map(async (stopResult) => {
+          assert.equal(await stopResult, "exited");
+          assert.equal(isPidAlive(pid), false, "stop must wait for the child to exit after SIGKILL");
+        }),
+      );
+    } finally {
+      await client.stop();
+    }
+    console.log("ACP process: concurrent stop waits for SIGKILL exit confirmation");
   } finally {
     for (const pid of trackedPids) {
       try {
@@ -513,4 +597,3 @@ process.stdin.on("data", (chunk) => {
     rmSync(dir, { recursive: true, force: true });
   }
 }
-console.log("provider registration: one-shot helper shutdown tracking passed");

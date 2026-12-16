@@ -452,14 +452,6 @@ export function streamAntigravityAcp(
         throw new Error("Antigravity ACP requires a user message to send.");
       }
 
-      // If a fresh session was requested or history shrank/branched, reset ACP session.
-      if (
-        extra?.forceFreshSession ||
-        (manager.syncedTurnCount > 0 && userTurnCount <= manager.syncedTurnCount)
-      ) {
-        await manager.resetSession();
-      }
-
       setLastEndpoint("acp://agy");
       manager.setActiveTurnSignal(options?.signal);
       manager.ui.beginTurn();
@@ -468,6 +460,11 @@ export function streamAntigravityAcp(
       const ensured = await manager.ensureSession({
         cwd: extra?.cwd,
         resumeSessionId: extra?.forceFreshSession ? undefined : extra?.resumeSessionId,
+        // Reset if a fresh session was requested or history shrank/branched.
+        reset: Boolean(
+          extra?.forceFreshSession ||
+          (manager.syncedTurnCount > 0 && userTurnCount <= manager.syncedTurnCount),
+        ),
         piTools,
         signal: options?.signal,
       });

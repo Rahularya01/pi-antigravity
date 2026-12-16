@@ -210,6 +210,7 @@ export class AcpSessionManager {
   private readonly clientOptions: AcpClientOptions;
   private readonly enablePiToolsBridge: boolean;
   private client?: AcpClient;
+  private shutdownGeneration = 0;
   private sessionId?: string;
   private sessionCwd?: string;
   private bridgedToolsSignature = "";
@@ -323,7 +324,14 @@ export class AcpSessionManager {
     resumeSessionId?: string;
     piTools?: readonly Tool[];
     signal?: AbortSignal;
+    reset?: boolean;
   }): Promise<{ client: AcpClient; sessionId: string; isFresh: boolean }> {
+    const expectedGen = this.shutdownGeneration;
+    if (options.reset) {
+      await this.resetSession();
+      this.assertShutdownGeneration(expectedGen);
+    }
+
     const cwd = options.cwd || this.ui.context?.cwd || process.cwd();
     const piTools = this.enablePiToolsBridge
       ? filterPiToolsForAcpBridge(options.piTools ?? [])
@@ -336,9 +344,14 @@ export class AcpSessionManager {
     if (piTools.length > 0) {
       this.mcpBridge.setTools(piTools);
       await this.mcpBridge.start();
+      if (this.shutdownGeneration !== expectedGen && !this.client) {
+        await this.mcpBridge.stop();
+      }
+      this.assertShutdownGeneration(expectedGen);
     }
 
-    const client = await this.ensureClient(cwd, options.signal);
+    const client = await this.ensureClient(cwd, expectedGen, options.signal);
+    this.assertShutdownGeneration(expectedGen);
 
     // If a session was opened before Pi tools were available and tools are now present,
     // start a fresh session so `agy acp` discovers the `pi` MCP server.
@@ -367,6 +380,7 @@ export class AcpSessionManager {
           { sessionId: options.resumeSessionId, cwd, mcpServers },
           options.signal,
         );
+        this.assertShutdownGeneration(expectedGen);
         this.sessionId = loaded.sessionId || options.resumeSessionId;
         this.sessionCwd = cwd;
         this.bridgedToolsSignature = toolsSignature;
@@ -375,30 +389,39 @@ export class AcpSessionManager {
           this.absorbServerMode(loaded.modes.currentModeId);
         }
         await this.applyModeToSession(client, this.sessionId, this.mode, options.signal);
+        this.assertShutdownGeneration(expectedGen);
         this.updateStatusBadge();
         return { client, sessionId: this.sessionId, isFresh: false };
       } catch {
+        this.assertShutdownGeneration(expectedGen);
         // Fall through and create a fresh session.
       }
     }
 
     const systemAppend = buildPiToolsSystemPromptAppend(piTools);
-    const created = await client.newSession(
-      {
-        cwd,
-        mcpServers,
-        ...(systemAppend
-          ? { _meta: { antigravity: { systemPrompt: { append: systemAppend } } } }
-          : {}),
-      },
-      options.signal,
-    );
+    const created = await client
+      .newSession(
+        {
+          cwd,
+          mcpServers,
+          ...(systemAppend
+            ? { _meta: { antigravity: { systemPrompt: { append: systemAppend } } } }
+            : {}),
+        },
+        options.signal,
+      )
+      .catch((error: unknown) => {
+        this.assertShutdownGeneration(expectedGen);
+        throw error;
+      });
+    this.assertShutdownGeneration(expectedGen);
     this.sessionId = created.sessionId;
     this.sessionCwd = cwd;
     this.bridgedToolsSignature = toolsSignature;
     this.syncedUserTurns = 0;
     this.ingestSessionMeta(created.models?.availableModels, created.configOptions, created._meta);
     await this.applyModeToSession(client, this.sessionId, this.mode, options.signal);
+    this.assertShutdownGeneration(expectedGen);
     this.onSessionIdChanged?.(this.sessionId, cwd);
     this.updateStatusBadge();
     return { client, sessionId: this.sessionId, isFresh: true };
@@ -517,6 +540,7 @@ export class AcpSessionManager {
   }
 
   async shutdown(): Promise<void> {
+    this.shutdownGeneration++;
     this.cancelActiveTurn("Antigravity ACP shutdown");
     this.ui.clearTurn();
     this.ui.setStatus(undefined);
@@ -531,16 +555,38 @@ export class AcpSessionManager {
     this.unsubscribeUpdates = undefined;
     const client = this.client;
     this.client = undefined;
-    if (client) {
-      if (oldSessionId && client.isAlive) {
-        await client.closeSession(oldSessionId);
+    try {
+      if (client) {
+        if (oldSessionId && client.isAlive) {
+          await client.closeSession(oldSessionId);
+        }
+        if ((await client.stop()) === "unconfirmed") {
+          const message = "Antigravity ACP child process did not confirm exit after SIGKILL";
+          const context = this.ui.context;
+          if (context?.hasUI) {
+            context.ui.notify(message, "warning");
+          } else {
+            console.error(message);
+          }
+        }
       }
-      await client.stop();
+    } finally {
+      await this.mcpBridge.stop();
     }
-    await this.mcpBridge.stop();
   }
 
-  private async ensureClient(cwd: string, signal?: AbortSignal): Promise<AcpClient> {
+  private assertShutdownGeneration(expectedGen: number): void {
+    if (this.shutdownGeneration !== expectedGen) {
+      throw new Error("Antigravity ACP request aborted: shutdown");
+    }
+  }
+
+  private async ensureClient(
+    cwd: string,
+    expectedGen: number,
+    signal?: AbortSignal,
+  ): Promise<AcpClient> {
+    this.assertShutdownGeneration(expectedGen);
     if (this.client?.isAlive) {
       return this.client;
     }
@@ -578,7 +624,14 @@ export class AcpSessionManager {
     });
 
     this.client = client;
-    await client.start(signal);
+    try {
+      await client.start(signal);
+    } finally {
+      if (this.shutdownGeneration !== expectedGen) {
+        await client.stop().catch(() => {});
+        this.assertShutdownGeneration(expectedGen);
+      }
+    }
     this.updateStatusBadge();
     return client;
   }

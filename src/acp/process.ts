@@ -22,7 +22,10 @@ const DEFAULT_CLIENT_VERSION = "0.17.0";
 const INITIALIZE_TIMEOUT_MS = 20_000;
 const CONTROL_TIMEOUT_MS = 20_000;
 const STOP_GRACE_MS = 1_500;
+const SIGKILL_GRACE_MS = 2_000;
 const MAX_STDERR_LINES = 40;
+
+type AcpStopResult = "exited" | "not-running" | "unconfirmed";
 
 export type AcpClientOptions = {
   binary?: string;
@@ -55,6 +58,7 @@ export class AcpClient {
   private readonly updateListeners = new Set<AcpSessionUpdateHandler>();
   private permissionHandler?: AcpPermissionHandler;
   private startPromise?: Promise<AcpInitializeResult>;
+  private stopPromise?: Promise<AcpStopResult>;
   private resolvedBin?: string;
 
   constructor(options: AcpClientOptions = {}) {
@@ -185,45 +189,58 @@ export class AcpClient {
     }
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<AcpStopResult> {
+    if (this.stopPromise) return this.stopPromise;
+
     const child = this.child;
     const rpc = this.rpc;
     this.child = undefined;
     this.rpc = undefined;
     this.initResult = undefined;
 
-    rpc?.close(new Error("ACP client stopped"));
+    this.stopPromise = new Promise<AcpStopResult>((resolve) => {
+      rpc?.close(new Error("ACP client stopped"));
 
-    if (!child || child.exitCode !== null || child.signalCode !== null) {
-      return;
-    }
+      if (!child || child.exitCode !== null || child.signalCode !== null) {
+        resolve("not-running");
+        return;
+      }
 
-    await new Promise<void>((resolve) => {
       let settled = false;
-      const done = () => {
+      let sigkillDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
+      const done = (result: AcpStopResult) => {
         if (settled) return;
         settled = true;
         clearTimeout(killTimer);
-        resolve();
+        clearTimeout(sigkillDeadlineTimer);
+        child.off("exit", onExit);
+        child.off("close", onExit);
+        resolve(result);
       };
-      child.once("exit", done);
-      child.once("close", done);
+      const onExit = () => done("exited");
+      child.once("exit", onExit);
+      child.once("close", onExit);
+
+      const killTimer = setTimeout(() => {
+        sigkillDeadlineTimer = setTimeout(() => done("unconfirmed"), SIGKILL_GRACE_MS);
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          done("exited");
+        }
+      }, STOP_GRACE_MS);
       try {
         child.stdin?.end();
         child.kill("SIGTERM");
       } catch {
-        done();
-        return;
+        // Still wait for exit or escalation if graceful termination fails.
       }
-      const killTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Already gone.
-        }
-        done();
-      }, STOP_GRACE_MS);
-    });
+    })
+      .catch(() => "unconfirmed" as const)
+      .finally(() => {
+        this.stopPromise = undefined;
+      });
+    return this.stopPromise;
   }
 
   private requireRpc(): AcpRpcConnection {
