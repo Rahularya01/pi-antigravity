@@ -347,6 +347,35 @@ try {
     "aborted",
     "expected abort during onPayload wait to abort turn",
   );
+
+  let calledOnPreAborted = false;
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const preAbortedRes = await streamAntigravityAcp(
+    mockModel,
+    {
+      messages: [
+        ...ctx5.messages,
+        res5,
+        { role: "user", content: "GATED_TURN", timestamp: 8 },
+        gatedRes,
+        { role: "user", content: "PRE_ABORTED", timestamp: 10 },
+      ],
+    },
+    {
+      signal: preAborted.signal,
+      onPayload: async () => {
+        calledOnPreAborted = true;
+      },
+    },
+    manager,
+  ).result();
+  assert.equal(preAbortedRes.stopReason, "aborted");
+  assert.equal(
+    calledOnPreAborted,
+    false,
+    "expected pre-aborted signal to skip onPayload invocation",
+  );
 } finally {
   await manager.shutdown();
 }

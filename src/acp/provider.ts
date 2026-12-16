@@ -378,6 +378,10 @@ export function streamAntigravityAcp(
     };
 
     try {
+      if (options?.signal?.aborted) {
+        finishWithError(new Error("Antigravity ACP request aborted"), true);
+        return;
+      }
       if (options?.onPayload) {
         await options.onPayload(undefined, model);
       }
