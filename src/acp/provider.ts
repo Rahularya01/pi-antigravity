@@ -169,15 +169,34 @@ function applyAcpUsage(
   output: AssistantMessage,
   model: Model<Api>,
   usage: AcpPromptUsage | undefined,
+  contextUsed?: number,
+  modelRounds = 1,
 ): void {
-  if (!usage) return;
-  const input = usage.inputTokens ?? 0;
-  const outputTokens = (usage.outputTokens ?? 0) + (usage.thoughtTokens ?? 0);
-  const cacheRead = usage.cachedReadTokens ?? 0;
-  const cacheWrite = usage.cachedWriteTokens ?? 0;
-  const totalTokens = usage.totalTokens ?? input + outputTokens + cacheRead + cacheWrite;
+  const used =
+    typeof contextUsed === "number" && Number.isFinite(contextUsed) ? Math.round(contextUsed) : 0;
+  const hasContextUsed = used > 0;
+  if (!usage) {
+    if (hasContextUsed) {
+      output.usage = {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: used,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      };
+    }
+    return;
+  }
+  let input = usage.inputTokens ?? 0;
+  let outputTokens = (usage.outputTokens ?? 0) + (usage.thoughtTokens ?? 0);
+  let cacheRead = usage.cachedReadTokens ?? 0;
+  let cacheWrite = usage.cachedWriteTokens ?? 0;
+  const rawPrompt = input + cacheRead + cacheWrite;
+  let totalTokens = usage.totalTokens ?? rawPrompt + outputTokens;
 
-  output.usage = {
+  // Price the raw cumulative per-turn bill first so billing totals stay accurate.
+  const rawUsage = {
     input,
     output: outputTokens,
     cacheRead,
@@ -185,7 +204,79 @@ function applyAcpUsage(
     totalTokens,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   };
-  calculateCost(model, output.usage);
+  calculateCost(model, rawUsage);
+
+  // `agy acp` reports cumulative prompt, output, and thought token totals across
+  // every internal round in one `session/prompt` turn, while Pi reads the final
+  // message's usage (`totalTokens` and `input + cacheRead`) as live context fill.
+  // Normalize whenever Pi saw multiple tool rounds OR whenever cumulative prompt
+  // tokens exceed the live `usage_update.used` fill (e.g., when `agy` runs
+  // built-in tools like `search_web` without yielding a Pi MCP tool round).
+  const rounds = Math.max(1, modelRounds);
+  const cumulativeExceedsContext = hasContextUsed && rawPrompt > used;
+  if (rounds > 1 || cumulativeExceedsContext) {
+    const effectiveRounds = cumulativeExceedsContext
+      ? Math.max(rounds, Math.round(rawPrompt / used))
+      : rounds;
+    outputTokens = Math.round(outputTokens / effectiveRounds);
+    if (hasContextUsed) {
+      outputTokens = Math.min(outputTokens, Math.floor(used * 0.5));
+      const targetPrompt = Math.max(0, used - outputTokens);
+      if (rawPrompt > 0) {
+        const scale = targetPrompt / rawPrompt;
+        input = Math.round(input * scale);
+        cacheRead = Math.round(cacheRead * scale);
+        cacheWrite = Math.round(cacheWrite * scale);
+        const drift = targetPrompt - (input + cacheRead + cacheWrite);
+        if (drift !== 0) {
+          if (cacheRead > 0 || cacheRead + drift >= 0) {
+            cacheRead = Math.max(0, cacheRead + drift);
+          } else {
+            input = Math.max(0, input + drift);
+          }
+        }
+      } else {
+        cacheRead = targetPrompt;
+      }
+      totalTokens = used;
+    } else if (rawPrompt > 0) {
+      input = Math.round(input / effectiveRounds);
+      cacheRead = Math.round(cacheRead / effectiveRounds);
+      cacheWrite = Math.round(cacheWrite / effectiveRounds);
+      totalTokens = input + outputTokens + cacheRead + cacheWrite;
+    } else {
+      totalTokens = outputTokens;
+    }
+  } else if (hasContextUsed) {
+    // Report live context occupancy without rescaling the single-round component counts.
+    totalTokens = used;
+  }
+
+  // Pi detects silent overflow from input + cacheRead, not totalTokens.
+  const cw = model.contextWindow;
+  if (hasContextUsed && rawPrompt > 0 && cw > 0 && used > cw) {
+    const need = cw + 1 - (input + cacheRead);
+    if (need > 0) {
+      const fromWrite = Math.min(cacheWrite, need);
+      cacheWrite -= fromWrite;
+      outputTokens -= Math.min(outputTokens, need - fromWrite);
+      if (cacheRead > 0 || input === 0) {
+        cacheRead += need;
+      } else {
+        input += need;
+      }
+    }
+    totalTokens = used;
+  }
+
+  output.usage = {
+    input,
+    output: outputTokens,
+    cacheRead,
+    cacheWrite,
+    totalTokens,
+    cost: rawUsage.cost,
+  };
 }
 
 /**
@@ -298,6 +389,7 @@ export function streamAntigravityAcp(
     const finishWithToolCalls = (turn: ActiveAcpTurnController, calls: IncomingPiToolCall[]) => {
       if (streamFinished) return;
       streamFinished = true;
+      turn.toolRounds += 1;
       closeActiveBlock();
       turn.detachSink();
 
@@ -333,11 +425,21 @@ export function streamAntigravityAcp(
     const finishWithDone = (
       result: { stopReason?: string; usage?: AcpPromptUsage },
       userTurnCount: number,
+      turn?: ActiveAcpTurnController,
     ) => {
       if (streamFinished) return;
       streamFinished = true;
       closeActiveBlock();
-      applyAcpUsage(output, model, result.usage);
+      applyAcpUsage(
+        output,
+        model,
+        result.usage,
+        turn?.lastContextUsed,
+        (turn?.toolRounds ?? 0) + 1,
+      );
+      if (output.usage.totalTokens > 0) {
+        manager.setLastContextUsed(output.usage.totalTokens);
+      }
       output.stopReason = mapStopReason(result.stopReason);
       manager.markTurnSynced(userTurnCount);
       setLastStatus(200);
@@ -407,7 +509,7 @@ export function streamAntigravityAcp(
             onThinking: appendThinking,
             onText: appendText,
             onToolBatch: (calls) => finishWithToolCalls(existingTurn, calls),
-            onPromptDone: (result) => finishWithDone(result, userTurnCount),
+            onPromptDone: (result) => finishWithDone(result, userTurnCount, existingTurn),
             onPromptError: (err, aborted) => finishWithError(err, aborted),
           };
 
@@ -529,6 +631,8 @@ export function streamAntigravityAcp(
       const controller: ActiveAcpTurnController = {
         sessionId,
         suspendedCalls,
+        toolRounds: 0,
+        lastContextUsed: undefined,
         cancel: (reason?: string) => {
           cancelled = true;
           const err = new Error(reason || "Antigravity ACP request aborted");
@@ -615,6 +719,14 @@ export function streamAntigravityAcp(
             }
             break;
           }
+          case "usage_update": {
+            const used = (update as { used?: unknown }).used;
+            if (typeof used === "number" && Number.isFinite(used) && used >= 0) {
+              controller.lastContextUsed = used;
+              manager.setLastContextUsed(used);
+            }
+            break;
+          }
           default:
             break;
         }
@@ -642,7 +754,7 @@ export function streamAntigravityAcp(
         onThinking: appendThinking,
         onText: appendText,
         onToolBatch: (calls) => finishWithToolCalls(controller, calls),
-        onPromptDone: (result) => finishWithDone(result, userTurnCount),
+        onPromptDone: (result) => finishWithDone(result, userTurnCount, controller),
         onPromptError: (err, aborted) => finishWithError(err, aborted),
       });
 
