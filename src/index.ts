@@ -138,6 +138,7 @@ function registerCompatApiProvider(streamHandler: StreamHandler): void {
 export default function (pi: ExtensionAPI): void {
   const acpManager = new AcpSessionManager();
   const helperAcpManager = new AcpSessionManager({ enablePiToolsBridge: false });
+  const activeOneShotDisposers = new Set<() => Promise<void>>();
   let helperBusy = false;
   let sessionLifecycleActive = false;
   let inMainTurn = false;
@@ -200,12 +201,21 @@ export default function (pi: ExtensionAPI): void {
         return s;
       }
       const oneShot = new AcpSessionManager({ enablePiToolsBridge: false });
+      let closing: Promise<void> | undefined;
+      const disposeOneShot = (): Promise<void> =>
+        (closing ??= oneShot
+          .shutdown()
+          .catch(() => {})
+          .finally(() => {
+            activeOneShotDisposers.delete(disposeOneShot);
+          }));
+      activeOneShotDisposers.add(disposeOneShot);
       const s = streamAntigravityAcp(model, context, helperOptions, oneShot, { cwd });
       void s
         .result()
         .catch(() => {})
         .finally(() => {
-          void oneShot.shutdown();
+          void disposeOneShot();
         });
       return s;
     }
@@ -300,9 +310,12 @@ export default function (pi: ExtensionAPI): void {
     sessionLifecycleActive = false;
     inMainTurn = false;
     persistedAcpSessionId = undefined;
-    await acpManager.shutdown();
-    await helperAcpManager.shutdown();
-    await shutdownScopedAcpHelper();
+    await Promise.allSettled([
+      acpManager.shutdown(),
+      helperAcpManager.shutdown(),
+      shutdownScopedAcpHelper(),
+      ...Array.from(activeOneShotDisposers, (dispose) => dispose()),
+    ]);
   });
 
   const initialCatalog = getCurrentAntigravityCatalog();

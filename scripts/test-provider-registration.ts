@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, AssistantMessageEventStream, Context, Model } from "@earendil-works/pi-ai";
@@ -297,3 +297,220 @@ process.stdin.on("data", (chunk) => {
   }
 }
 console.log("provider registration: out-of-band helper call isolation passed");
+
+// Overlapping helper calls that spawn one-shot ACP managers must be torn down on
+// session_shutdown even when their prompt is stalled without an AbortSignal, and
+// a one-shot already mid-shutdown must be awaited before session_shutdown returns.
+{
+  const dir = mkdtempSync(join(tmpdir(), "pi-agy-oneshot-"));
+  const fakeAgy = join(dir, "fake-agy-stall.mjs");
+  writeFileSync(
+    fakeAgy,
+    `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+let buf = "";
+let seq = 0;
+let slowClose = false;
+const dir = ${JSON.stringify(dir)};
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  const lines = buf.split("\\n");
+  buf = lines.pop() || "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+    } else if (msg.method === "session/new") {
+      seq += 1;
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "os-" + process.pid + "-" + seq, configOptions: [] } });
+    } else if (msg.method === "session/set_model") {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/close") {
+      if (slowClose) {
+        setTimeout(() => send({ jsonrpc: "2.0", id: msg.id, result: {} }), 150);
+      } else {
+        send({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    } else if (msg.method === "session/prompt") {
+      const text = (msg.params.prompt || []).map((b) => b.text || "").join("|");
+      const stall = text.match(/STALL_(\\d)/);
+      if (stall) {
+        writeFileSync(join(dir, "marker-stall" + stall[1] + "-" + process.pid), String(process.pid));
+        // Deliberately stall until shutdown.
+      } else {
+        slowClose = true;
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok:" + process.pid } } },
+        });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }
+    }
+  }
+});
+`,
+  );
+  chmodSync(fakeAgy, 0o755);
+
+  const prevBin = process.env.ANTIGRAVITY_ACP_BIN;
+  const prevOffline = process.env.PI_OFFLINE;
+  process.env.ANTIGRAVITY_ACP_BIN = fakeAgy;
+  process.env.PI_OFFLINE = "1";
+
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  let provConfig: RegisteredConfig | undefined;
+  const trackedPids = new Set<number>();
+
+  const waitForMarkerPid = async (prefix: string, timeoutMs = 5000): Promise<number> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const match = readdirSync(dir).find((name) => name.startsWith(prefix));
+      if (match) {
+        const pid = Number(match.slice(prefix.length));
+        if (Number.isInteger(pid) && pid > 0) {
+          trackedPids.add(pid);
+          return pid;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error(`Timed out waiting for marker ${prefix}`);
+  };
+
+  const isPidAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const waitForPidExit = async (pid: number, timeoutMs = 3000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!isPidAlive(pid)) return;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(isPidAlive(pid), false, `expected ACP process ${pid} to exit on session_shutdown`);
+  };
+
+  const raceTimeout = async <T>(promise: Promise<T>, label: string, ms = 5000): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), ms);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  const shutdownPi = new Proxy(
+    {},
+    {
+      get(_t, prop) {
+        if (prop === "on") {
+          return (ev: string, fn: (...args: unknown[]) => unknown) => {
+            handlers.set(ev, fn);
+          };
+        }
+        if (prop === "registerProvider") {
+          return (_id: string, cfg: RegisteredConfig) => {
+            provConfig = cfg;
+          };
+        }
+        if (prop === "getActiveTools") {
+          return () => ["read", "bash"];
+        }
+        return () => undefined;
+      },
+    },
+  ) as Parameters<typeof register>[0];
+
+  register(shutdownPi);
+  const model: Model<Api> = {
+    id: "gemini-4-carbon",
+    name: "Gemini 4 Carbon",
+    api: ANTIGRAVITY_API,
+    provider: "antigravity",
+    baseUrl: "https://antigravity.google",
+    reasoning: true,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 1048576,
+    maxTokens: 65536,
+  };
+
+  try {
+    await handlers.get("session_start")?.({}, { cwd: dir, hasUI: false });
+
+    // Hold helperAcpManager busy with a stalled first helper call.
+    const stall1Stream = provConfig!.streamSimple!(model, {
+      messages: [{ role: "user", content: "STALL_1", timestamp: 1 }],
+    });
+    const helperPid = await waitForMarkerPid("marker-stall1-");
+
+    // Overlapping second helper call creates a one-shot manager and stalls without an abort signal.
+    const stall2Stream = provConfig!.streamSimple!(model, {
+      messages: [{ role: "user", content: "STALL_2", timestamp: 2 }],
+    });
+    const oneShotStallPid = await waitForMarkerPid("marker-stall2-");
+    assert.notEqual(
+      oneShotStallPid,
+      helperPid,
+      "overlapping helper call must spawn a separate one-shot ACP process",
+    );
+
+    // A third overlapping one-shot completes normally and starts a slow shutdown right before quit.
+    const normalOneShotRes = await raceTimeout(
+      provConfig!.streamSimple!(model, {
+        messages: [{ role: "user", content: "NORMAL_ONE_SHOT", timestamp: 3 }],
+      }).result(),
+      "normal one-shot helper",
+    );
+    const normalText =
+      normalOneShotRes.content[0]?.type === "text" ? normalOneShotRes.content[0].text : "";
+    const normalPid = Number(normalText.replace(/^ok:/, ""));
+    assert.ok(Number.isInteger(normalPid) && normalPid > 0, `unexpected reply: ${normalText}`);
+    trackedPids.add(normalPid);
+    assert.notEqual(normalPid, helperPid);
+
+    // Yield so the normal one-shot's finally block initiates disposeOneShot().
+    await new Promise((resolve) => setImmediate(resolve));
+
+    await raceTimeout(
+      Promise.resolve(handlers.get("session_shutdown")?.({})),
+      "session_shutdown",
+    );
+
+    const stall2Result = await raceTimeout(stall2Stream.result(), "stalled one-shot result");
+    assert.equal(stall2Result.stopReason, "aborted");
+    await raceTimeout(stall1Stream.result(), "stalled helper result");
+
+    await waitForPidExit(oneShotStallPid);
+    await waitForPidExit(normalPid);
+    await waitForPidExit(helperPid);
+  } finally {
+    for (const pid of trackedPids) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
+    if (prevBin === undefined) delete process.env.ANTIGRAVITY_ACP_BIN;
+    else process.env.ANTIGRAVITY_ACP_BIN = prevBin;
+    if (prevOffline === undefined) delete process.env.PI_OFFLINE;
+    else process.env.PI_OFFLINE = prevOffline;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+console.log("provider registration: one-shot helper shutdown tracking passed");
