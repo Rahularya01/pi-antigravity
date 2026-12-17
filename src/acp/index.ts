@@ -55,7 +55,7 @@ export {
   type JsonRpcRequest,
   type JsonRpcResponse,
 } from "./protocol.js";
-export { buildPriorContextHandoff, streamAntigravityAcp } from "./provider.js";
+export { buildPriorContextHandoff, extractPiTools, streamAntigravityAcp } from "./provider.js";
 export {
   AcpSessionManager,
   convertPiMcpServersToAcp,
