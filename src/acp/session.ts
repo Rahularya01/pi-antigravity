@@ -222,12 +222,13 @@ export class AcpSessionManager {
   private currentThoughtLevel?: string;
   private tierName?: string;
   private syncedUserTurns = 0;
+  private syncedFirstMessageKey: string | undefined;
   private activeTurnAbortSignal?: AbortSignal;
   private activeTurn?: ActiveAcpTurnController;
   private unsubscribeUpdates?: () => void;
   private readonly externalUpdateListeners = new Set<AcpSessionUpdateHandler>();
   private getMcpServersFn?: () => readonly RegisteredMcpServer[];
-  private onSessionIdChanged?: (sessionId: string, cwd: string) => void;
+  private onSessionIdChanged?: (sessionId: string, cwd: string, firstMessageKey?: string) => void;
 
   constructor(options?: {
     clientOptions?: AcpClientOptions;
@@ -247,7 +248,9 @@ export class AcpSessionManager {
     this.getMcpServersFn = fn;
   }
 
-  setSessionPersistenceCallback(cb: (sessionId: string, cwd: string) => void): void {
+  setSessionPersistenceCallback(
+    cb: (sessionId: string, cwd: string, firstMessageKey?: string) => void,
+  ): void {
     this.onSessionIdChanged = cb;
   }
 
@@ -289,8 +292,17 @@ export class AcpSessionManager {
     return this.syncedUserTurns;
   }
 
-  markTurnSynced(userTurnCount: number): void {
+  get syncedFirstMessage(): string | undefined {
+    return this.syncedFirstMessageKey;
+  }
+
+  markFirstMessageSent(firstMessageKey: string | undefined): void {
+    this.syncedFirstMessageKey = firstMessageKey;
+  }
+
+  markTurnSynced(userTurnCount: number, firstMessageKey?: string): void {
     this.syncedUserTurns = userTurnCount;
+    this.syncedFirstMessageKey = firstMessageKey;
   }
 
   getSnapshot(): AcpSessionSnapshot {
@@ -321,6 +333,7 @@ export class AcpSessionManager {
   async ensureSession(options: {
     cwd?: string;
     resumeSessionId?: string;
+    firstMessageKey?: string;
     piTools?: readonly Tool[];
     signal?: AbortSignal;
   }): Promise<{ client: AcpClient; sessionId: string; isFresh: boolean }> {
@@ -397,9 +410,10 @@ export class AcpSessionManager {
     this.sessionCwd = cwd;
     this.bridgedToolsSignature = toolsSignature;
     this.syncedUserTurns = 0;
+    this.syncedFirstMessageKey = undefined;
     this.ingestSessionMeta(created.models?.availableModels, created.configOptions, created._meta);
     await this.applyModeToSession(client, this.sessionId, this.mode, options.signal);
-    this.onSessionIdChanged?.(this.sessionId, cwd);
+    this.onSessionIdChanged?.(this.sessionId, cwd, options.firstMessageKey);
     this.updateStatusBadge();
     return { client, sessionId: this.sessionId, isFresh: true };
   }
@@ -508,6 +522,7 @@ export class AcpSessionManager {
     this.sessionCwd = undefined;
     this.bridgedToolsSignature = "";
     this.syncedUserTurns = 0;
+    this.syncedFirstMessageKey = undefined;
     this.currentModelId = undefined;
     this.currentThoughtLevel = undefined;
     if (oldSessionId && this.client?.isAlive) {
@@ -525,6 +540,7 @@ export class AcpSessionManager {
     this.sessionCwd = undefined;
     this.bridgedToolsSignature = "";
     this.syncedUserTurns = 0;
+    this.syncedFirstMessageKey = undefined;
     this.currentModelId = undefined;
     this.currentThoughtLevel = undefined;
     this.unsubscribeUpdates?.();
@@ -547,6 +563,7 @@ export class AcpSessionManager {
     this.unsubscribeUpdates?.();
     this.sessionId = undefined;
     this.syncedUserTurns = 0;
+    this.syncedFirstMessageKey = undefined;
 
     const client = this.clientFactory({
       ...this.clientOptions,
@@ -557,6 +574,7 @@ export class AcpSessionManager {
           this.cancelActiveTurn("Antigravity ACP process exited");
           this.sessionId = undefined;
           this.syncedUserTurns = 0;
+          this.syncedFirstMessageKey = undefined;
           this.updateStatusBadge();
         }
         this.clientOptions.onExit?.(info);

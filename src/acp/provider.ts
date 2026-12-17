@@ -36,8 +36,8 @@ import {
   type ActiveAcpTurnSink,
 } from "./session.js";
 
-const MAX_HANDOFF_CHARS = 12_000;
-const MAX_HANDOFF_MSG_CHARS = 1_500;
+const MAX_HANDOFF_CHARS = 48_000;
+const MAX_HANDOFF_MSG_CHARS = 24_000;
 const TOOL_BATCH_COALESCE_MS = 35;
 
 function extractPiTools(context: Context): Tool[] {
@@ -54,6 +54,13 @@ function extractPiTools(context: Context): Tool[] {
     }
   }
   return Array.isArray(context.tools) ? context.tools : [];
+}
+
+function firstMessageFingerprint(messages: readonly Message[]): string | undefined {
+  const first = messages[0];
+  if (!first) return undefined;
+  const text = extractMessageText(first);
+  return `${first.role}:${text.length}:${text.slice(0, 120)}:${text.slice(-120)}`;
 }
 
 function extractMessageText(message: Message): string {
@@ -118,9 +125,20 @@ function collectTrailingToolResults(messages: readonly Message[]): ToolResultMes
   return results;
 }
 
+function formatHandoffEntry(msg: Message): string | undefined {
+  const text = extractMessageText(msg);
+  if (!text) return undefined;
+  const snippet = cleanText(text, MAX_HANDOFF_MSG_CHARS);
+  if (!snippet) return undefined;
+  const roleLabel = msg.role === "user" ? "User" : "Assistant";
+  return `[${roleLabel}]: ${snippet}`;
+}
+
 /**
  * Build a compact handoff preamble when a fresh ACP session inherits prior Pi
  * conversation turns (for example, after switching models mid-chat or branching).
+ * Pins `prior[0]` first so an older compaction summary is preserved even when
+ * recent messages exceed the total handoff budget.
  */
 export function buildPriorContextHandoff(
   messages: readonly Message[],
@@ -131,20 +149,22 @@ export function buildPriorContextHandoff(
     .filter((m) => m.role === "user" || m.role === "assistant");
   if (prior.length === 0) return undefined;
 
-  const lines: string[] = [];
+  const pinned = formatHandoffEntry(prior[0]);
+  const tail: string[] = [];
   let budget = MAX_HANDOFF_CHARS;
-  for (let i = prior.length - 1; i >= 0; i--) {
-    const msg = prior[i];
-    const text = extractMessageText(msg);
-    if (!text) continue;
-    const roleLabel = msg.role === "user" ? "User" : "Assistant";
-    const snippet = cleanText(text, MAX_HANDOFF_MSG_CHARS);
-    const entry = `[${roleLabel}]: ${snippet}`;
-    if (entry.length + 2 > budget && lines.length > 0) break;
-    lines.unshift(entry);
+  if (pinned) {
+    budget -= pinned.length + 2;
+  }
+
+  for (let i = prior.length - 1; i >= 1; i--) {
+    const entry = formatHandoffEntry(prior[i]);
+    if (!entry) continue;
+    if (entry.length + 2 > budget && (pinned !== undefined || tail.length > 0)) break;
+    tail.unshift(entry);
     budget -= entry.length + 2;
   }
 
+  const lines = pinned ? [pinned, ...tail] : tail;
   if (lines.length === 0) return undefined;
   return [
     "<pi_conversation_context>",
@@ -198,7 +218,12 @@ export function streamAntigravityAcp(
   context: Context,
   options: AntigravityStreamOptions | undefined,
   manager: AcpSessionManager,
-  extra?: { resumeSessionId?: string; cwd?: string },
+  extra?: {
+    resumeSessionId?: string;
+    resumeFirstMessageKey?: string;
+    compactedSinceLastSession?: boolean;
+    cwd?: string;
+  },
 ): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
 
@@ -333,13 +358,16 @@ export function streamAntigravityAcp(
     const finishWithDone = (
       result: { stopReason?: string; usage?: AcpPromptUsage },
       userTurnCount: number,
+      firstMessageKey?: string,
     ) => {
       if (streamFinished) return;
       streamFinished = true;
       closeActiveBlock();
       applyAcpUsage(output, model, result.usage);
       output.stopReason = mapStopReason(result.stopReason);
-      manager.markTurnSynced(userTurnCount);
+      if (output.stopReason !== "aborted") {
+        manager.markTurnSynced(userTurnCount, firstMessageKey);
+      }
       setLastStatus(200);
       setLastLatencyMs(Date.now() - startedAt);
       setLastError(undefined);
@@ -380,6 +408,7 @@ export function streamAntigravityAcp(
     try {
       const messages = context.messages ?? [];
       const userTurnCount = messages.filter((m) => m.role === "user").length;
+      const currentFirstMessageKey = firstMessageFingerprint(messages);
       const trailingToolResults = collectTrailingToolResults(messages);
       const existingTurn = manager.getActiveTurn();
 
@@ -407,7 +436,7 @@ export function streamAntigravityAcp(
             onThinking: appendThinking,
             onText: appendText,
             onToolBatch: (calls) => finishWithToolCalls(existingTurn, calls),
-            onPromptDone: (result) => finishWithDone(result, userTurnCount),
+            onPromptDone: (result) => finishWithDone(result, userTurnCount, currentFirstMessageKey),
             onPromptError: (err, aborted) => finishWithError(err, aborted),
           };
 
@@ -452,8 +481,24 @@ export function streamAntigravityAcp(
         throw new Error("Antigravity ACP requires a user message to send.");
       }
 
-      // If history shrank or branched relative to what ACP has seen, reset ACP session.
-      if (manager.syncedTurnCount > 0 && userTurnCount <= manager.syncedTurnCount) {
+      const resumeMismatch = Boolean(
+        extra?.resumeSessionId &&
+        extra.resumeFirstMessageKey &&
+        currentFirstMessageKey &&
+        extra.resumeFirstMessageKey !== currentFirstMessageKey,
+      );
+
+      // If history shrank, branched, or was rewritten by compaction, reset the ACP session.
+      const historyRewritten =
+        Boolean(extra?.compactedSinceLastSession) ||
+        resumeMismatch ||
+        (manager.syncedTurnCount > 0 && userTurnCount <= manager.syncedTurnCount) ||
+        Boolean(
+          manager.syncedFirstMessage &&
+          currentFirstMessageKey &&
+          currentFirstMessageKey !== manager.syncedFirstMessage,
+        );
+      if (historyRewritten) {
         await manager.resetSession();
       }
 
@@ -464,7 +509,8 @@ export function streamAntigravityAcp(
       const piTools = extractPiTools(context);
       const ensured = await manager.ensureSession({
         cwd: extra?.cwd,
-        resumeSessionId: extra?.resumeSessionId,
+        resumeSessionId: historyRewritten ? undefined : extra?.resumeSessionId,
+        firstMessageKey: currentFirstMessageKey,
         piTools,
         signal: options?.signal,
       });
@@ -642,9 +688,13 @@ export function streamAntigravityAcp(
         onThinking: appendThinking,
         onText: appendText,
         onToolBatch: (calls) => finishWithToolCalls(controller, calls),
-        onPromptDone: (result) => finishWithDone(result, userTurnCount),
+        onPromptDone: (result) => finishWithDone(result, userTurnCount, currentFirstMessageKey),
         onPromptError: (err, aborted) => finishWithError(err, aborted),
       });
+
+      // Record the first-message fingerprint on dispatch so an aborted first turn
+      // still detects an in-place compaction rewrite without inflating syncedTurnCount.
+      manager.markFirstMessageSent(currentFirstMessageKey);
 
       if (options?.signal) {
         onAbort = () => {
