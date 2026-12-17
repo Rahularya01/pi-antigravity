@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import type { Api, Context, Model, Tool } from "@earendil-works/pi-ai";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Api, AssistantMessageEventStream, Context, Model, Tool } from "@earendil-works/pi-ai";
+import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   AcpSessionManager,
   buildPriorContextHandoff,
@@ -8,8 +11,8 @@ import {
   isInternalPiMcpToolCall,
   streamAntigravityAcp,
 } from "../src/acp/index.js";
-import { inspectPersistedAcpSession } from "../src/index.js";
-import { ANTIGRAVITY_API } from "../src/types/types.js";
+import registerExtension, { inspectPersistedAcpSession } from "../src/index.js";
+import { ANTIGRAVITY_API, type AntigravityStreamOptions } from "../src/types/types.js";
 
 // Inline mock ACP JSON-RPC stdio server executed via `node -e`.
 const MOCK_ACP_SERVER = `
@@ -284,7 +287,8 @@ try {
   const res4 = await streamAntigravityAcp(mockModel, ctx4, undefined, manager).result();
   assert.equal(res4.content[0]?.type === "text" ? res4.content[0].text : "", "perm=allow_once");
 
-  // 4. Abort signal sends session/cancel and terminates stream as aborted
+  // 4. Abort signal sends session/cancel and terminates stream as aborted without
+  // inflating syncedTurnCount, so retrying the same turn reuses the ACP session.
   const ac = new AbortController();
   const ctx5: Context = {
     messages: [
@@ -297,18 +301,44 @@ try {
   setTimeout(() => ac.abort(), 50);
   const res5 = await s5.result();
   assert.equal(res5.stopReason, "aborted");
+  assert.equal(manager.syncedTurnCount, 5, "aborted turn must not increment syncedTurnCount");
 
-  // 4b. In-place compaction rewrite (same or larger user turn count, changed first message)
-  // resets the ACP session and preserves a long compaction summary in handoff.
+  const ctx5Retry: Context = {
+    messages: [
+      ...ctx4.messages,
+      res4,
+      { role: "user", content: "retry after abort", timestamp: 8 },
+    ],
+  };
+  const res5Retry = await streamAntigravityAcp(mockModel, ctx5Retry, undefined, manager).result();
+  assert.equal(res5Retry.stopReason, "stop");
+  assert.equal(
+    manager.getSnapshot().sessionId,
+    "mock-session-1",
+    "retrying an aborted turn reuses the active ACP session",
+  );
+  assert.equal(manager.syncedTurnCount, 6);
+
+  // 4b. In-place compaction rewrite with strictly more user turns than syncedTurnCount (7 > 6)
+  // and a changed first message resets the ACP session via the fingerprint path.
   const prevSid = manager.getSnapshot().sessionId;
   const longSummary = "COMPACTION_SUMMARY: " + "x".repeat(6000) + " TAIL_MARKER";
   const compactedCtx: Context = {
     messages: [
       { role: "user", content: longSummary, timestamp: 10 },
-      { role: "user", content: "Continue after compaction", timestamp: 11 },
+      { role: "user", content: "Follow-up 2", timestamp: 11 },
+      { role: "user", content: "Follow-up 3", timestamp: 12 },
+      { role: "user", content: "Follow-up 4", timestamp: 13 },
+      { role: "user", content: "Follow-up 5", timestamp: 14 },
+      { role: "user", content: "Follow-up 6", timestamp: 15 },
+      { role: "user", content: "Continue after compaction", timestamp: 16 },
     ],
   };
-  const handoffText = buildPriorContextHandoff(compactedCtx.messages, 1);
+  assert.ok(
+    compactedCtx.messages.filter((m) => m.role === "user").length > manager.syncedTurnCount,
+    "test 4b must have strictly more user turns than syncedTurnCount to exercise fingerprint reset",
+  );
+  const handoffText = buildPriorContextHandoff(compactedCtx.messages, 6);
   assert.ok(
     handoffText?.includes("TAIL_MARKER"),
     "long compaction summary should not truncate at 1500 chars",
@@ -321,11 +351,79 @@ try {
     prevSid,
     "in-place first-message rewrite should start a fresh ACP session",
   );
+
+  // 4c. An aborted first turn on a fresh session still records firstMessageKey on dispatch
+  // without inflating syncedTurnCount, so a subsequent rewrite still resets the session.
+  await manager.resetSession();
+  const abortFirst = new AbortController();
+  const firstAbortCtx: Context = {
+    messages: [{ role: "user", content: "FIRST_TURN_TRIGGER_ABORT", timestamp: 20 }],
+  };
+  const firstAbortStream = streamAntigravityAcp(
+    mockModel,
+    firstAbortCtx,
+    { signal: abortFirst.signal },
+    manager,
+  );
+  setTimeout(() => abortFirst.abort(), 50);
+  const firstAbortRes = await firstAbortStream.result();
+  assert.equal(firstAbortRes.stopReason, "aborted");
+  assert.equal(manager.syncedTurnCount, 0);
+  assert.ok(manager.syncedFirstMessage, "aborted first turn records firstMessageKey on dispatch");
+
+  const abortedFirstSid = manager.getSnapshot().sessionId;
+  const rewrittenAfterFirstAbort = await streamAntigravityAcp(
+    mockModel,
+    { messages: [{ role: "user", content: "COMPACTED_REPLACEMENT_FIRST_MSG", timestamp: 21 }] },
+    undefined,
+    manager,
+  ).result();
+  assert.equal(rewrittenAfterFirstAbort.stopReason, "stop");
+  assert.notEqual(
+    manager.getSnapshot().sessionId,
+    abortedFirstSid,
+    "rewriting first message after an aborted first turn starts a fresh ACP session",
+  );
 } finally {
   await manager.shutdown();
 }
 
-// inspectPersistedAcpSession skips stale sessions superseded by a newer Pi compaction entry.
+// 4d. buildPriorContextHandoff pins prior[0] (compaction summary) even when newer messages exceed 48k chars.
+{
+  const summary = "COMPACTION_SUMMARY_PINNED: " + "s".repeat(10_000) + " SUMMARY_END";
+  const recent1 = "RECENT_1: " + "a".repeat(20_000);
+  const recent2 = "RECENT_2: " + "b".repeat(20_000);
+  const recent3 = "RECENT_3: " + "c".repeat(20_000);
+  const handoffPinned = buildPriorContextHandoff(
+    [
+      { role: "user", content: summary, timestamp: 1 },
+      { role: "user", content: recent1, timestamp: 2 },
+      { role: "user", content: recent2, timestamp: 3 },
+      { role: "user", content: recent3, timestamp: 4 },
+      { role: "user", content: "current prompt", timestamp: 5 },
+    ],
+    4,
+  );
+  assert.ok(handoffPinned, "handoff should be produced when prior messages exist");
+  assert.ok(
+    handoffPinned.includes("COMPACTION_SUMMARY_PINNED:") && handoffPinned.includes("SUMMARY_END"),
+    "prior[0] compaction summary must be preserved when newer messages exceed 48k chars",
+  );
+  assert.ok(
+    handoffPinned.includes("RECENT_3:"),
+    "newest message should fit in remaining budget after pinned summary",
+  );
+  assert.ok(
+    !handoffPinned.includes("RECENT_1:"),
+    "older non-pinned messages should be dropped to stay within budget",
+  );
+  assert.ok(
+    handoffPinned.indexOf("COMPACTION_SUMMARY_PINNED:") < handoffPinned.indexOf("RECENT_3:"),
+    "pinned summary must appear before newer messages in chronological order",
+  );
+}
+
+// inspectPersistedAcpSession skips stale sessions superseded by a newer Pi compaction or branch_summary entry.
 const makeCtx = (entries: unknown[], cwd = "/repo") =>
   ({
     cwd,
@@ -364,6 +462,238 @@ assert.deepEqual(
     compactedSinceLastSession: true,
   },
 );
+
+assert.deepEqual(
+  inspectPersistedAcpSession(
+    makeCtx([
+      {
+        type: "custom",
+        customType: "antigravity-acp-session",
+        data: { sessionId: "s-old", cwd: "/repo" },
+      },
+      { type: "branch_summary" },
+    ]),
+  ),
+  {
+    persisted: undefined,
+    compactedSinceLastSession: true,
+  },
+);
+
+assert.deepEqual(
+  inspectPersistedAcpSession(
+    makeCtx([
+      {
+        type: "custom",
+        customType: "antigravity-acp-session",
+        data: { sessionId: "s-old", cwd: "/repo" },
+      },
+      { type: "branch_summary" },
+      {
+        type: "custom",
+        customType: "antigravity-acp-session",
+        data: { sessionId: "s-new", cwd: "/repo", firstMessageKey: "user:3:hey:hey" },
+      },
+    ]),
+  ),
+  {
+    persisted: { sessionId: "s-new", firstMessageKey: "user:3:hey:hey" },
+    compactedSinceLastSession: false,
+  },
+);
+
+// 4e. /antigravity.acp reset and session_tree suppress resuming an older persisted ACP session
+// even when getEntries() still contains the old entry with a matching firstMessageKey.
+{
+  const scratchDir = mkdtempSync(join(tmpdir(), "pi-agy-reset-"));
+  const mockBin = join(scratchDir, "mock-agy");
+  writeFileSync(
+    mockBin,
+    `#!/usr/bin/env node
+let buf = "";
+let freshCount = 0;
+const loadedSessions = new Set();
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  const lines = buf.split("\\n");
+  buf = lines.pop() || "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+      });
+    } else if (msg.method === "session/new") {
+      freshCount += 1;
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { sessionId: "fresh-" + freshCount, configOptions: [] },
+      });
+    } else if (msg.method === "session/load") {
+      loadedSessions.add(msg.params.sessionId);
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { sessionId: msg.params.sessionId, configOptions: [] },
+      });
+    } else if (
+      msg.method === "session/close" ||
+      msg.method === "session/set_model" ||
+      msg.method === "session/set_mode"
+    ) {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/set_config_option") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [] } });
+    } else if (msg.method === "session/prompt") {
+      const sid = msg.params.sessionId;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "sid=" + sid + ";loaded=" + loadedSessions.has(sid) },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+`,
+    "utf8",
+  );
+  chmodSync(mockBin, 0o755);
+
+  const prevBin = process.env.ANTIGRAVITY_ACP_BIN;
+  const prevOffline = process.env.PI_OFFLINE;
+  process.env.ANTIGRAVITY_ACP_BIN = mockBin;
+  process.env.PI_OFFLINE = "1";
+
+  const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+  const commands = new Map<string, (args: string, ctx: ExtensionCommandContext) => Promise<void>>();
+  let streamSimple:
+    | ((
+        model: Model<Api>,
+        context: Context,
+        options?: AntigravityStreamOptions,
+      ) => AssistantMessageEventStream)
+    | undefined;
+  const entries: unknown[] = [
+    {
+      type: "custom",
+      customType: "antigravity-acp-session",
+      data: {
+        sessionId: "s-old",
+        cwd: scratchDir,
+        firstMessageKey: "user:11:same prompt:same prompt",
+      },
+    },
+  ];
+
+  const fakePi = new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        if (prop === "on") {
+          return (event: string, fn: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) => {
+            handlers.set(event, fn);
+          };
+        }
+        if (prop === "registerProvider") {
+          return (_id: string, cfg: { streamSimple?: typeof streamSimple }) => {
+            streamSimple = cfg.streamSimple;
+          };
+        }
+        if (prop === "registerCommand") {
+          return (
+            name: string,
+            cfg: { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> },
+          ) => {
+            commands.set(name, cfg.handler);
+          };
+        }
+        if (prop === "appendEntry") {
+          return (customType: string, data: unknown) => {
+            entries.push({ type: "custom", customType, data });
+          };
+        }
+        return () => undefined;
+      },
+    },
+  );
+
+  registerExtension(fakePi as unknown as Parameters<typeof registerExtension>[0]);
+  assert.ok(streamSimple, "streamSimple registered by extension");
+
+  const liveExtCtx = {
+    cwd: scratchDir,
+    hasUI: false,
+    sessionManager: { getEntries: () => entries },
+    ui: {
+      notify: () => {},
+      setWidget: () => {},
+      setWorkingMessage: () => {},
+      setStatus: () => {},
+    },
+  } as unknown as ExtensionCommandContext;
+
+  const samePromptCtx: Context = {
+    messages: [{ role: "user", content: "same prompt", timestamp: 1 }],
+  };
+
+  try {
+    await handlers.get("session_start")?.({}, liveExtCtx);
+
+    // Explicit `/antigravity.acp reset` suppresses resuming `s-old` even though `entries` still holds it.
+    await commands.get("antigravity.acp")?.("reset", liveExtCtx);
+    const afterResetRes = await streamSimple(mockModel, samePromptCtx).result();
+    const afterResetText =
+      afterResetRes.content[0]?.type === "text" ? afterResetRes.content[0].text : "";
+    assert.equal(
+      afterResetText,
+      "sid=fresh-1;loaded=false",
+      "/antigravity.acp reset must start a fresh session instead of resuming s-old from getEntries()",
+    );
+
+    // `session_tree` without a `branch_summary` entry also suppresses resuming `fresh-1` from getEntries().
+    await handlers.get("session_tree")?.({}, liveExtCtx);
+    const afterTreeRes = await streamSimple(mockModel, samePromptCtx).result();
+    const afterTreeText =
+      afterTreeRes.content[0]?.type === "text" ? afterTreeRes.content[0].text : "";
+    assert.equal(
+      afterTreeText,
+      "sid=fresh-2;loaded=false",
+      "session_tree must start a fresh session instead of resuming the prior persisted session",
+    );
+
+    // After shutdown + fresh `session_start`, suppression is cleared and the latest persisted session resumes.
+    await handlers.get("session_shutdown")?.({}, liveExtCtx);
+    await handlers.get("session_start")?.({}, liveExtCtx);
+    const afterRestartRes = await streamSimple(mockModel, samePromptCtx).result();
+    const afterRestartText =
+      afterRestartRes.content[0]?.type === "text" ? afterRestartRes.content[0].text : "";
+    assert.equal(
+      afterRestartText,
+      "sid=fresh-2;loaded=true",
+      "session_start clears suppression so the newest persisted session can resume",
+    );
+  } finally {
+    await handlers.get("session_shutdown")?.({}, liveExtCtx);
+    if (prevBin === undefined) delete process.env.ANTIGRAVITY_ACP_BIN;
+    else process.env.ANTIGRAVITY_ACP_BIN = prevBin;
+    if (prevOffline === undefined) delete process.env.PI_OFFLINE;
+    else process.env.PI_OFFLINE = prevOffline;
+    rmSync(scratchDir, { recursive: true, force: true });
+  }
+}
 
 assert.equal(manager.getSnapshot().alive, false);
 

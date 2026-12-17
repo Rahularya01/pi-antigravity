@@ -88,8 +88,8 @@ export function inspectPersistedAcpSession(ctx: ExtensionContext | undefined): {
   let sawNewerCompaction = false;
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i] as { type?: string; customType?: string; data?: unknown };
-    // Never resume an older ACP session across a newer Pi compaction.
-    if (entry.type === "compaction") {
+    // Never resume an older ACP session across a newer Pi compaction or branch summary.
+    if (entry.type === "compaction" || entry.type === "branch_summary") {
       sawNewerCompaction = true;
       continue;
     }
@@ -158,28 +158,30 @@ function registerCompatApiProvider(streamHandler: StreamHandler): void {
 export default function (pi: ExtensionAPI): void {
   const acpManager = new AcpSessionManager();
   let persistedAcpSession: PersistedAcpSession | undefined;
+  let resumeSuppressed = false;
 
   if (typeof pi.getMcpServers === "function") {
     acpManager.setMcpServersProvider(() => pi.getMcpServers());
   }
-  if (typeof pi.appendEntry === "function") {
-    acpManager.setSessionPersistenceCallback((sessionId, cwd, firstMessageKey) => {
-      persistedAcpSession = { sessionId, firstMessageKey };
-      try {
-        pi.appendEntry(ACP_SESSION_ENTRY_TYPE, { sessionId, cwd, firstMessageKey });
-      } catch {
-        // Session persistence is best-effort (e.g. in-memory print mode).
-      }
-    });
-  }
+  acpManager.setSessionPersistenceCallback((sessionId, cwd, firstMessageKey) => {
+    persistedAcpSession = { sessionId, firstMessageKey };
+    if (typeof pi.appendEntry !== "function") return;
+    try {
+      pi.appendEntry(ACP_SESSION_ENTRY_TYPE, { sessionId, cwd, firstMessageKey });
+      resumeSuppressed = false;
+    } catch {
+      // Session persistence is best-effort (e.g. in-memory print mode).
+    }
+  });
 
   const streamAcpOnly: StreamHandler = (model, context, options) => {
     const liveCtx = acpManager.ui.context;
     const hasLiveEntries = typeof liveCtx?.sessionManager?.getEntries === "function";
-    const inspected = hasLiveEntries
-      ? inspectPersistedAcpSession(liveCtx)
-      : { persisted: persistedAcpSession, compactedSinceLastSession: false };
-    if (hasLiveEntries) {
+    const inspected =
+      !resumeSuppressed && hasLiveEntries
+        ? inspectPersistedAcpSession(liveCtx)
+        : { persisted: persistedAcpSession, compactedSinceLastSession: false };
+    if (!resumeSuppressed && hasLiveEntries) {
       persistedAcpSession = inspected.persisted;
     }
     return streamAntigravityAcp(model, context, options, acpManager, {
@@ -196,6 +198,7 @@ export default function (pi: ExtensionAPI): void {
   // are available in both interactive and headless print modes.
   pi.on("session_start", async (_event, ctx) => {
     acpManager.ui.setContext(ctx);
+    resumeSuppressed = false;
     persistedAcpSession = inspectPersistedAcpSession(ctx).persisted;
     if (process.env.PI_OFFLINE !== undefined) return;
     if (typeof ctx.modelRegistry?.refresh !== "function") return;
@@ -242,21 +245,25 @@ export default function (pi: ExtensionAPI): void {
 
   pi.on("session_before_switch", async () => {
     persistedAcpSession = undefined;
+    resumeSuppressed = true;
     await acpManager.resetSession();
   });
 
   pi.on("session_before_fork", async () => {
     persistedAcpSession = undefined;
+    resumeSuppressed = true;
     await acpManager.resetSession();
   });
 
   pi.on("session_tree", async () => {
     persistedAcpSession = undefined;
+    resumeSuppressed = true;
     await acpManager.resetSession();
   });
 
   pi.on("session_shutdown", async () => {
     persistedAcpSession = undefined;
+    resumeSuppressed = true;
     await acpManager.shutdown();
     await shutdownScopedAcpHelper();
   });
@@ -374,6 +381,7 @@ export default function (pi: ExtensionAPI): void {
 
         if (sub === "reset") {
           persistedAcpSession = undefined;
+          resumeSuppressed = true;
           await acpManager.resetSession();
           emitCommandOutput(
             ctx,
