@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import type { Api, Context, Model, Tool } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -9,6 +10,20 @@ import {
   streamAntigravityAcp,
 } from "../src/acp/index.js";
 import { ANTIGRAVITY_API } from "../src/types/types.js";
+
+async function withTimeout<T>(promise: Promise<T>, label: string, ms = 3000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out waiting for: ${label}`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 // Inline mock ACP JSON-RPC stdio server executed via `node -e`.
 const MOCK_ACP_SERVER = `
@@ -300,16 +315,14 @@ try {
   // 4b. options.onPayload is awaited before ACP prompt dispatch and honors abort while waiting
   let onPayloadCalls = 0;
   let seenPayload: unknown = "unset";
+  const gatedAc = new AbortController();
   const gatedRes = await streamAntigravityAcp(
     mockModel,
     {
-      messages: [
-        ...ctx5.messages,
-        res5,
-        { role: "user", content: "GATED_TURN", timestamp: 8 },
-      ],
+      messages: [...ctx5.messages, res5, { role: "user", content: "GATED_TURN", timestamp: 8 }],
     },
     {
+      signal: gatedAc.signal,
       onPayload: async (payload) => {
         onPayloadCalls += 1;
         seenPayload = payload;
@@ -321,6 +334,12 @@ try {
   assert.equal(gatedRes.stopReason, "stop");
   assert.equal(onPayloadCalls, 1, "expected onPayload to run once before ACP prompt");
   assert.equal(seenPayload, undefined, "expected ACP onPayload to pass undefined payload");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(
+    getEventListeners(gatedAc.signal, "abort").length,
+    0,
+    "expected temporary abort listener removed after successful gated turn",
+  );
 
   const abortController = new AbortController();
   const abortedDuringHook = await streamAntigravityAcp(
@@ -375,6 +394,138 @@ try {
     calledOnPreAborted,
     false,
     "expected pre-aborted signal to skip onPayload invocation",
+  );
+
+  // Abort while onPayload remains pending: ends promptly without waiting and suppresses late rejection
+  const pendingHookUnhandled: unknown[] = [];
+  const onPendingUnhandled = (reason: unknown) => {
+    pendingHookUnhandled.push(reason);
+  };
+  process.on("unhandledRejection", onPendingUnhandled);
+  try {
+    const pendingAbortAc = new AbortController();
+    let rejectPendingHook!: (err: Error) => void;
+    const pendingHook = new Promise<void>((_resolve, reject) => {
+      rejectPendingHook = reject;
+    });
+    const pendingStream = streamAntigravityAcp(
+      mockModel,
+      {
+        messages: [
+          ...ctx5.messages,
+          res5,
+          { role: "user", content: "GATED_TURN", timestamp: 8 },
+          gatedRes,
+          { role: "user", content: "PENDING_HOOK_ABORT", timestamp: 11 },
+        ],
+      },
+      {
+        signal: pendingAbortAc.signal,
+        onPayload: () => pendingHook,
+      },
+      manager,
+    );
+    setTimeout(() => pendingAbortAc.abort(), 15);
+    const pendingRes = await withTimeout(
+      pendingStream.result(),
+      "abort while onPayload stays pending",
+    );
+    assert.equal(pendingRes.stopReason, "aborted");
+    assert.equal(pendingRes.content.length, 0);
+    rejectPendingHook(new Error("late hook failure"));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      pendingHookUnhandled.length,
+      0,
+      "expected no unhandledRejection from late hook rejection after abort",
+    );
+  } finally {
+    process.removeListener("unhandledRejection", onPendingUnhandled);
+  }
+
+  // Hook that aborts synchronously and then stays pending must not hang
+  const syncAbortAc = new AbortController();
+  const syncAbortRes = await withTimeout(
+    streamAntigravityAcp(
+      mockModel,
+      {
+        messages: [
+          ...ctx5.messages,
+          res5,
+          { role: "user", content: "GATED_TURN", timestamp: 8 },
+          gatedRes,
+          { role: "user", content: "SYNC_ABORT_PENDING_HOOK", timestamp: 12 },
+        ],
+      },
+      {
+        signal: syncAbortAc.signal,
+        onPayload: () => {
+          syncAbortAc.abort();
+          return new Promise<void>(() => {});
+        },
+      },
+      manager,
+    ).result(),
+    "sync abort inside pending onPayload",
+  );
+  assert.equal(syncAbortRes.stopReason, "aborted");
+  assert.equal(syncAbortRes.content.length, 0);
+
+  // Non-promise-returning onPayload hook resolves cleanly and removes temporary abort listener
+  const nonPromiseAc = new AbortController();
+  const nonPromiseRes = await streamAntigravityAcp(
+    mockModel,
+    {
+      messages: [
+        ...ctx5.messages,
+        res5,
+        { role: "user", content: "GATED_TURN", timestamp: 8 },
+        gatedRes,
+        { role: "user", content: "NON_PROMISE_HOOK", timestamp: 13 },
+      ],
+    },
+    {
+      signal: nonPromiseAc.signal,
+      onPayload: () => ({ ignored: true }),
+    },
+    manager,
+  ).result();
+  assert.equal(nonPromiseRes.stopReason, "stop");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(
+    getEventListeners(nonPromiseAc.signal, "abort").length,
+    0,
+    "expected temporary abort listener removed after non-promise hook",
+  );
+
+  // Sync-throwing onPayload hook surfaces as normal error and removes temporary abort listener
+  const syncThrowAc = new AbortController();
+  const syncThrowRes = await streamAntigravityAcp(
+    mockModel,
+    {
+      messages: [
+        ...ctx5.messages,
+        res5,
+        { role: "user", content: "GATED_TURN", timestamp: 8 },
+        gatedRes,
+        nonPromiseRes,
+        { role: "user", content: "SYNC_THROW_HOOK", timestamp: 14 },
+      ],
+    },
+    {
+      signal: syncThrowAc.signal,
+      onPayload: () => {
+        throw new Error("sync limiter failure");
+      },
+    },
+    manager,
+  ).result();
+  assert.equal(syncThrowRes.stopReason, "error");
+  assert.equal(syncThrowRes.errorMessage, "sync limiter failure");
+  assert.equal(
+    getEventListeners(syncThrowAc.signal, "abort").length,
+    0,
+    "expected temporary abort listener removed after sync-throwing hook",
   );
 } finally {
   await manager.shutdown();
@@ -531,6 +682,207 @@ try {
   assert.equal(bridgeManager.getSnapshot().piToolsBridged, 1);
 } finally {
   await bridgeManager.shutdown();
+}
+
+// 5b. Suspended tool-result continuation abort & hook-error edge cases (isolated manager per case)
+async function startSuspendedTurn() {
+  const mgr = new AcpSessionManager({
+    clientOptions: { binary: process.execPath, args: ["-e", MCP_TOOL_SERVER] },
+  });
+  const turn1Ctx: Context = {
+    tools: piTools,
+    messages: [{ role: "user", content: "Read package.json", timestamp: 1 }],
+  };
+  const turn1Res = await streamAntigravityAcp(mockModel, turn1Ctx, undefined, mgr).result();
+  assert.equal(turn1Res.stopReason, "toolUse");
+  const tc = turn1Res.content.find((b) => b.type === "toolCall");
+  assert.ok(tc && tc.type === "toolCall");
+  const turn = mgr.getActiveTurn();
+  assert.ok(turn, "expected active suspended turn after toolUse");
+  assert.equal(turn.suspendedCalls.size, 1, "expected 1 suspended MCP call");
+  const continuationCtx: Context = {
+    tools: piTools,
+    messages: [
+      ...turn1Ctx.messages,
+      turn1Res,
+      {
+        role: "toolResult",
+        toolCallId: tc.id,
+        toolName: "read",
+        content: [{ type: "text", text: '{"version":"0.16.0"}' }],
+        isError: false,
+        timestamp: 2,
+      },
+    ],
+  };
+  return { mgr, continuationCtx, turn };
+}
+
+// 5b-1. Pre-aborted continuation skips onPayload and cancels the suspended turn
+{
+  const { mgr, continuationCtx, turn } = await startSuspendedTurn();
+  try {
+    let hookCalled = false;
+    const preAbortedAc = new AbortController();
+    preAbortedAc.abort();
+    const res = await streamAntigravityAcp(
+      mockModel,
+      continuationCtx,
+      {
+        signal: preAbortedAc.signal,
+        onPayload: async () => {
+          hookCalled = true;
+        },
+      },
+      mgr,
+    ).result();
+    assert.equal(res.stopReason, "aborted");
+    assert.equal(hookCalled, false);
+    assert.equal(mgr.getActiveTurn(), undefined, "expected suspended turn cancelled on pre-abort");
+    assert.equal(turn.suspendedCalls.size, 0, "expected suspended MCP calls cleared on pre-abort");
+  } finally {
+    await mgr.shutdown();
+  }
+}
+
+// 5b-2. Abort while onPayload stays pending on continuation cancels the suspended turn promptly
+{
+  const { mgr, continuationCtx, turn } = await startSuspendedTurn();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const abortAc = new AbortController();
+    let rejectPending!: (err: Error) => void;
+    const pendingHook = new Promise<void>((_resolve, reject) => {
+      rejectPending = reject;
+    });
+    const stream = streamAntigravityAcp(
+      mockModel,
+      continuationCtx,
+      {
+        signal: abortAc.signal,
+        onPayload: () => pendingHook,
+      },
+      mgr,
+    );
+    setTimeout(() => abortAc.abort(), 15);
+    const res = await withTimeout(stream.result(), "abort pending onPayload on continuation");
+    assert.equal(res.stopReason, "aborted");
+    assert.equal(mgr.getActiveTurn(), undefined, "expected suspended turn cancelled during hook");
+    assert.equal(turn.suspendedCalls.size, 0, "expected suspended MCP calls cleared during hook");
+    rejectPending(new Error("late continuation hook error"));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(unhandled.length, 0, "expected no unhandledRejection after continuation abort");
+  } finally {
+    process.removeListener("unhandledRejection", onUnhandled);
+    await mgr.shutdown();
+  }
+}
+
+// 5b-3a. Abort-aware onPayload rejecting asynchronously on abort cancels the suspended turn
+{
+  const { mgr, continuationCtx, turn } = await startSuspendedTurn();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const abortAc = new AbortController();
+    const stream = streamAntigravityAcp(
+      mockModel,
+      continuationCtx,
+      {
+        signal: abortAc.signal,
+        onPayload: () =>
+          new Promise<void>((_resolve, reject) => {
+            abortAc.signal.addEventListener(
+              "abort",
+              () => reject(new Error("limiter cancelled")),
+              { once: true },
+            );
+          }),
+      },
+      mgr,
+    );
+    setTimeout(() => abortAc.abort(), 15);
+    const res = await withTimeout(stream.result(), "abort-aware onPayload rejecting on abort");
+    assert.equal(res.stopReason, "aborted");
+    assert.equal(res.errorMessage, "Antigravity ACP request aborted");
+    assert.equal(mgr.getActiveTurn(), undefined);
+    assert.equal(turn.suspendedCalls.size, 0);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(unhandled.length, 0);
+  } finally {
+    process.removeListener("unhandledRejection", onUnhandled);
+    await mgr.shutdown();
+  }
+}
+
+// 5b-3b. Abort-aware onPayload that aborts and throws immediately routes through local catch to cancel
+{
+  const { mgr, continuationCtx, turn } = await startSuspendedTurn();
+  try {
+    const abortAc = new AbortController();
+    const res = await streamAntigravityAcp(
+      mockModel,
+      continuationCtx,
+      {
+        signal: abortAc.signal,
+        onPayload: async () => {
+          abortAc.abort();
+          throw new Error("limiter cancelled");
+        },
+      },
+      mgr,
+    ).result();
+    assert.equal(res.stopReason, "aborted");
+    assert.equal(res.errorMessage, "Antigravity ACP request aborted");
+    assert.equal(mgr.getActiveTurn(), undefined);
+    assert.equal(turn.suspendedCalls.size, 0);
+  } finally {
+    await mgr.shutdown();
+  }
+}
+
+// 5b-4. Negative case: non-aborted onPayload rejection leaves continuation turn active & resumable
+{
+  const { mgr, continuationCtx, turn } = await startSuspendedTurn();
+  try {
+    const signalAc = new AbortController();
+    const errRes = await streamAntigravityAcp(
+      mockModel,
+      continuationCtx,
+      {
+        signal: signalAc.signal,
+        onPayload: async () => {
+          throw new Error("rate limiter unavailable");
+        },
+      },
+      mgr,
+    ).result();
+    assert.equal(errRes.stopReason, "error");
+    assert.equal(errRes.errorMessage, "rate limiter unavailable");
+    assert.equal(
+      getEventListeners(signalAc.signal, "abort").length,
+      0,
+      "expected temporary abort listener removed after async hook rejection",
+    );
+    assert.equal(mgr.getActiveTurn(), turn, "expected non-aborted hook error to keep turn active");
+    assert.equal(turn.suspendedCalls.size, 1, "expected suspended MCP call kept for retry");
+
+    // Retry without hook error resumes and completes the suspended turn
+    const retryRes = await streamAntigravityAcp(mockModel, continuationCtx, undefined, mgr).result();
+    assert.equal(retryRes.stopReason, "stop");
+    const retryText = retryRes.content.find((b) => b.type === "text");
+    assert.ok(retryText && retryText.type === "text");
+    assert.equal(retryText.text, 'hasRead=true;content={"version":"0.16.0"}');
+  } finally {
+    await mgr.shutdown();
+  }
 }
 
 console.log("acp stream, ui bridge & Pi MCP tool loop tests: passed");

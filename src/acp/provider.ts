@@ -377,16 +377,41 @@ export function streamAntigravityAcp(
       resolveTurnWait?.();
     };
 
+    const abortBeforeDispatch = () => {
+      if (streamFinished) return;
+      manager.cancelActiveTurn("Antigravity ACP request aborted");
+      finishWithError(new Error("Antigravity ACP request aborted"), true);
+    };
+
     try {
-      if (options?.signal?.aborted) {
-        finishWithError(new Error("Antigravity ACP request aborted"), true);
+      const signal = options?.signal;
+      if (signal?.aborted) {
+        abortBeforeDispatch();
         return;
       }
-      if (options?.onPayload) {
-        await options.onPayload(undefined, model);
+      const onPayload = options?.onPayload;
+      if (onPayload) {
+        // Race the hook against abort so a never-settling hook cannot block cancellation;
+        // late hook rejections after abort are swallowed to avoid unhandled rejections.
+        let notifyHookAbort = (): void => {};
+        const hookAborted = new Promise<void>((resolve) => {
+          notifyHookAbort = () => resolve();
+        });
+        signal?.addEventListener("abort", notifyHookAbort, { once: true });
+        try {
+          const hook = (async () => {
+            await onPayload(undefined, model);
+          })();
+          void hook.catch(() => {});
+          await (signal ? Promise.race([hook, hookAborted]) : hook);
+        } catch (error) {
+          if (!signal?.aborted) throw error;
+        } finally {
+          signal?.removeEventListener("abort", notifyHookAbort);
+        }
       }
-      if (options?.signal?.aborted) {
-        finishWithError(new Error("Antigravity ACP request aborted"), true);
+      if (signal?.aborted) {
+        abortBeforeDispatch();
         return;
       }
 
