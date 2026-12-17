@@ -453,4 +453,143 @@ try {
   await bridgeManager.shutdown();
 }
 
+// 6. cancelActiveTurn() clears the owned MCP tool-call handler without breaking
+//    the ownership guard for an overlapping newer turn.
+type McpToolCallJsonRpcResponse = {
+  result?: {
+    content?: Array<{ type?: string; text?: string }>;
+    isError?: boolean;
+  };
+};
+
+async function postBridgeToolCall(
+  mgr: AcpSessionManager,
+  toolName: string,
+  args: Record<string, unknown>,
+  id: number,
+): Promise<McpToolCallJsonRpcResponse> {
+  const server = mgr.mcpBridge.toAcpMcpServer();
+  assert.ok(server && "type" in server && server.type === "http");
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  for (const h of server.headers) {
+    headers[h.name] = h.value;
+  }
+  const res = await fetch(server.url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name: toolName, arguments: args },
+    }),
+  });
+  assert.equal(res.status, 200);
+  return (await res.json()) as McpToolCallJsonRpcResponse;
+}
+
+const cancelBridgeManager = new AcpSessionManager({
+  clientOptions: { binary: process.execPath, args: ["-e", MCP_TOOL_SERVER] },
+});
+try {
+  // 6a. After cancelActiveTurn(), direct tools/call sees an inactive bridge rather than a stale cancelled handler.
+  const cancelCtx: Context = {
+    tools: piTools,
+    messages: [{ role: "user", content: "Read package.json before cancel", timestamp: 1 }],
+  };
+  const cancelRes = await streamAntigravityAcp(
+    mockModel,
+    cancelCtx,
+    undefined,
+    cancelBridgeManager,
+  ).result();
+  assert.equal(cancelRes.stopReason, "toolUse");
+  assert.ok(cancelBridgeManager.getActiveTurn());
+
+  cancelBridgeManager.cancelActiveTurn("test cancel");
+  assert.equal(cancelBridgeManager.getActiveTurn(), undefined);
+
+  const inactiveRes = await postBridgeToolCall(
+    cancelBridgeManager,
+    "read",
+    { path: "package.json" },
+    101,
+  );
+  assert.equal(inactiveRes.result?.isError, true);
+  assert.equal(
+    inactiveRes.result?.content?.[0]?.text,
+    'Pi tool bridge is not active for "read".',
+  );
+
+  // 6b. Ownership guard: cancelling a superseded older turn directly must not clear the newer turn's handler.
+  const turnACtx: Context = {
+    tools: piTools,
+    messages: [{ role: "user", content: "Turn A read package.json", timestamp: 2 }],
+  };
+  const turnARes = await streamAntigravityAcp(
+    mockModel,
+    turnACtx,
+    undefined,
+    cancelBridgeManager,
+  ).result();
+  assert.equal(turnARes.stopReason, "toolUse");
+  const turnA = cancelBridgeManager.getActiveTurn();
+  assert.ok(turnA);
+  assert.equal(turnA.suspendedCalls.size, 1);
+
+  // Simulate an overlapping turn replacing A without cancelling it first.
+  cancelBridgeManager.setActiveTurn(undefined);
+
+  const turnBCtx: Context = {
+    tools: piTools,
+    messages: [{ role: "user", content: "Turn B read package.json", timestamp: 3 }],
+  };
+  const turnBRes = await streamAntigravityAcp(
+    mockModel,
+    turnBCtx,
+    undefined,
+    cancelBridgeManager,
+  ).result();
+  assert.equal(turnBRes.stopReason, "toolUse");
+  const turnB = cancelBridgeManager.getActiveTurn();
+  assert.ok(turnB);
+  assert.notEqual(turnB, turnA);
+  assert.equal(turnB.suspendedCalls.size, 1);
+
+  // Stale turnA cancellation must not remove turnB's active bridge handler.
+  turnA.cancel("stale turn A cancel");
+  assert.equal(cancelBridgeManager.getActiveTurn(), turnB);
+
+  let directCallSettled = false;
+  let directCallEarlyResponse: McpToolCallJsonRpcResponse | undefined;
+  const directCallPromise = postBridgeToolCall(
+    cancelBridgeManager,
+    "read",
+    { path: "README.md" },
+    102,
+  ).then((res) => {
+    directCallSettled = true;
+    directCallEarlyResponse = res;
+    return res;
+  });
+
+  const deadline = Date.now() + 2_000;
+  while (turnB.suspendedCalls.size < 2 && !directCallSettled && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(
+    directCallSettled,
+    false,
+    `expected direct tools/call to suspend into turn B, got: ${JSON.stringify(directCallEarlyResponse)}`,
+  );
+  assert.equal(turnB.suspendedCalls.size, 2);
+
+  cancelBridgeManager.cancelActiveTurn("cleanup turn B");
+  const cancelledDirectRes = await directCallPromise;
+  assert.equal(cancelledDirectRes.result?.isError, true);
+  assert.equal(cancelledDirectRes.result?.content?.[0]?.text, "cleanup turn B");
+} finally {
+  await cancelBridgeManager.shutdown();
+}
+
 console.log("acp stream, ui bridge & Pi MCP tool loop tests: passed");
