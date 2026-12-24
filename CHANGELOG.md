@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Long-session context-size guard:** Trigger Pi compaction after a settled run when the active Antigravity transcript reaches 80% of the model context window (override with `ANTIGRAVITY_CONTEXT_GUARD_TOKENS`; `0` disables). Antigravity's persistent ACP session keeps its own conversation state, so Pi's usage fields can leave Pi's threshold compaction idle while the local transcript grows without bound.
+
 ## [0.17.0] - 2026-12-11
 
 ### Added

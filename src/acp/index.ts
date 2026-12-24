@@ -9,6 +9,11 @@ export {
   type AcpDiscoveredModels,
 } from "./catalog.js";
 export {
+  estimatePiContextTokens,
+  exceedsContextGuardLimit,
+  getContextGuardLimitTokens,
+} from "./context-guard.js";
+export {
   ACP_NATIVE_EQUIVALENT_PI_TOOLS,
   PiMcpToolBridge,
   buildPiToolsSystemPromptAppend,

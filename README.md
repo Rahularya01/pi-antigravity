@@ -109,6 +109,7 @@ All environment variables start with `ANTIGRAVITY_` (the legacy `NOAGY_` prefix 
 | `ANTIGRAVITY_ACP_SANDBOX` | Set to `1` to pass `--sandbox` when launching `agy acp`. |
 | `ANTIGRAVITY_ACP_ADD_DIRS` | Path-delimiter-separated extra workspace directories passed via `--add-dir` to `agy acp`. |
 | `ANTIGRAVITY_WEB_FETCH_MAX_CHARS` | Character budget for `read_url_content` / `/antigravity.fetch` before spilling to a temp file (default `60000`). |
+| `ANTIGRAVITY_CONTEXT_GUARD_TOKENS` | Token threshold for compacting Pi's Antigravity transcript after a settled run (default: 80% of the active model's context window; set `0` to disable). Needed because ACP session usage tracks `agy`'s conversation, not the growing Pi transcript. |
 | `ANTIGRAVITY_NO_EXTRA_TOOLS` | Set to `1` to disable registering `google_search`, `generate_image`, and `read_url_content` tools (slash commands stay available). |
 | `ANTIGRAVITY_NO_SEARCH_TOOL` | Set to `1` to disable only `google_search`. |
 | `ANTIGRAVITY_NO_FETCH_TOOL` | Set to `1` to disable only `read_url_content`. |
