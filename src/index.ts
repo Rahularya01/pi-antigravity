@@ -39,11 +39,13 @@ import {
 } from "./acp/index.js";
 import { getLastDiagnostics } from "./diagnostics/index.js";
 import {
+  ANTIGRAVITY_SIDE_TURN_CACHE,
   applyAntigravityCatalog,
   getCurrentAntigravityCatalog,
   PROVIDER_ID,
   PROVIDER_NAME,
   resolvedCatalog,
+  stampSideTurnCache,
 } from "./models/index.js";
 import { ANTIGRAVITY_API, type AntigravityStreamOptions } from "./types/types.js";
 import { isRecord, redactSecrets } from "./utils/index.js";
@@ -234,23 +236,25 @@ export default function (pi: ExtensionAPI): void {
   const refreshModelsHandler = async (context: RefreshModelsContext) => {
     if (!context.allowNetwork || context.signal?.aborted) {
       if (context.stored?.models?.length) {
-        return [...context.stored.models] as unknown as ReturnType<
-          typeof getCurrentAntigravityCatalog
-        >["models"];
+        return context.stored.models.map((model) => ({
+          ...model,
+          sideTurnCache: ANTIGRAVITY_SIDE_TURN_CACHE,
+        }));
       }
-      return [...getCurrentAntigravityCatalog().models];
+      return stampSideTurnCache(getCurrentAntigravityCatalog().models);
     }
     const discovered = await discoverAcpModels({
       cwd: acpManager.ui.context?.cwd,
       signal: context.signal,
     });
     const next = resolvedCatalog(discovered.catalog, getCurrentAntigravityCatalog());
+    const nextModels = stampSideTurnCache(next.models);
     if (discovered.catalog.models.length > 0) {
-      applyAntigravityCatalog(next);
+      applyAntigravityCatalog({ ...next, models: nextModels });
       if (typeof context.publish === "function") {
         await context.publish({
           persist: {
-            models: next.models.map((m) => ({
+            models: nextModels.map((m) => ({
               ...m,
               type: "chat" as const,
               api: ANTIGRAVITY_API,
@@ -262,7 +266,7 @@ export default function (pi: ExtensionAPI): void {
         });
       }
     }
-    return [...next.models];
+    return nextModels;
   };
 
   const providerConfig = {
@@ -270,7 +274,7 @@ export default function (pi: ExtensionAPI): void {
     baseUrl: ACP_BASE_URL,
     api: ANTIGRAVITY_API,
     apiKey: ACP_AUTH_SENTINEL,
-    models: [...initialCatalog.models],
+    models: stampSideTurnCache(initialCatalog.models),
     refreshModels: refreshModelsHandler,
     oauth: {
       name: PROVIDER_NAME,
