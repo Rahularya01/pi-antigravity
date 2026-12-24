@@ -108,6 +108,7 @@ All environment variables start with `ANTIGRAVITY_` (the legacy `NOAGY_` prefix 
 | `ANTIGRAVITY_ACP_AUTO_APPROVE` | Set to `1` to automatically approve native ACP permission requests (useful for headless / `pi -p` runs). Also honors `ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS=1`. |
 | `ANTIGRAVITY_ACP_SANDBOX` | Set to `1` to pass `--sandbox` when launching `agy acp`. |
 | `ANTIGRAVITY_ACP_ADD_DIRS` | Path-delimiter-separated extra workspace directories passed via `--add-dir` to `agy acp`. |
+| `ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS` | Maximum silence in ms while awaiting an ACP prompt update before cancelling the stalled turn and returning an error (default `300000`; set `0` to disable). Paused while Pi runs bridged tool calls. |
 | `ANTIGRAVITY_WEB_FETCH_MAX_CHARS` | Character budget for `read_url_content` / `/antigravity.fetch` before spilling to a temp file (default `60000`). |
 | `ANTIGRAVITY_NO_EXTRA_TOOLS` | Set to `1` to disable registering `google_search`, `generate_image`, and `read_url_content` tools (slash commands stay available). |
 | `ANTIGRAVITY_NO_SEARCH_TOOL` | Set to `1` to disable only `google_search`. |

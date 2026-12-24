@@ -84,6 +84,13 @@ process.stdin.on("data", (chunk) => {
         continue;
       }
 
+      if (promptText.includes("TRIGGER_STALL")) {
+        activeCancel = () => {
+          send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled" } });
+        };
+        continue;
+      }
+
       if (promptText.includes("NEED_PERMISSION")) {
         const permId = "perm-1";
         send({
@@ -296,6 +303,28 @@ try {
   setTimeout(() => ac.abort(), 50);
   const res5 = await s5.result();
   assert.equal(res5.stopReason, "aborted");
+
+  // 5. Silent ACP stall is cancelled and fails the stream instead of hanging forever
+  process.env.ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS = "80";
+  try {
+    const ctx6: Context = {
+      messages: [...ctx5.messages, res5, { role: "user", content: "TRIGGER_STALL", timestamp: 8 }],
+    };
+    const stallStartedAt = Date.now();
+    const res6 = await streamAntigravityAcp(mockModel, ctx6, undefined, manager).result();
+    assert.equal(res6.stopReason, "error");
+    assert.match(res6.errorMessage ?? "", /Antigravity ACP stalled: no activity for 80ms/);
+    assert.ok(Date.now() - stallStartedAt < 2000, "stalled stream should fail quickly");
+
+    // The manager recovers cleanly for the next turn.
+    const ctx7: Context = {
+      messages: [...ctx6.messages, res6, { role: "user", content: "after stall", timestamp: 9 }],
+    };
+    const res7 = await streamAntigravityAcp(mockModel, ctx7, undefined, manager).result();
+    assert.equal(res7.stopReason, "stop");
+  } finally {
+    delete process.env.ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS;
+  }
 } finally {
   await manager.shutdown();
 }
