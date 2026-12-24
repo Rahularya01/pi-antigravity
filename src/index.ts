@@ -22,6 +22,8 @@ import {
   AcpSessionManager,
   describeAntigravityTransport,
   discoverAcpModels,
+  exceedsContextGuardLimit,
+  getContextGuardLimitTokens,
   executeAcpSearch,
   executeSafeWebFetch,
   fetchAcpUsage,
@@ -137,6 +139,8 @@ function registerCompatApiProvider(streamHandler: StreamHandler): void {
 export default function (pi: ExtensionAPI): void {
   const acpManager = new AcpSessionManager();
   let persistedAcpSessionId: string | undefined;
+  let contextCompacting = false;
+  let contextGuardFailures = 0;
 
   if (typeof pi.getMcpServers === "function") {
     acpManager.setMcpServersProvider(() => pi.getMcpServers());
@@ -178,6 +182,39 @@ export default function (pi: ExtensionAPI): void {
 
   pi.on("before_agent_start", (_event, ctx) => {
     acpManager.ui.setContext(ctx);
+  });
+
+  pi.on("agent_settled", (_event, ctx) => {
+    if (contextCompacting || contextGuardFailures >= 2) return;
+    const model = ctx.model;
+    if (!model || model.provider !== PROVIDER_ID) return;
+    const limitTokens = getContextGuardLimitTokens(model);
+    if (limitTokens <= 0) return;
+    const sessionManager = ctx.sessionManager;
+    const entries =
+      typeof sessionManager.buildContextEntries === "function"
+        ? sessionManager.buildContextEntries()
+        : typeof sessionManager.getBranch === "function"
+          ? sessionManager.getBranch()
+          : [];
+    if (!exceedsContextGuardLimit(entries, limitTokens)) return;
+    contextCompacting = true;
+    ctx.compact({
+      customInstructions: "Keep current work state, open tasks, blockers and next actions concise.",
+      onComplete: () => {
+        contextCompacting = false;
+      },
+      onError: (error) => {
+        contextCompacting = false;
+        contextGuardFailures += 1;
+        if (contextGuardFailures < 2 && ctx.hasUI) {
+          ctx.ui.notify(
+            `Antigravity context guard compaction failed: ${redactSecrets(error.message)}`,
+            "warning",
+          );
+        }
+      },
+    });
   });
 
   pi.on("model_select", async (event, ctx) => {
