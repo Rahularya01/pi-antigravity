@@ -35,7 +35,18 @@ export type CallbackServer = {
 };
 
 // Model Types
-export type AntigravityModelConfig = Extract<ProviderModelConfig, { maxTokens: number }>;
+
+/**
+ * Hosts that schedule side turns (forks of the session's model) read this to know
+ * whether such a turn may reuse the conversation's prompt cache. Oh My Pi adds it
+ * to its model catalog; upstream Pi has no such field and ignores it.
+ */
+export type SideTurnCacheCapability = {
+  sideTurnCache?: "always" | "turn-end" | "never";
+};
+
+export type AntigravityModelConfig = Extract<ProviderModelConfig, { maxTokens: number }> &
+  SideTurnCacheCapability;
 
 export type AntigravityRouting = {
   off?: string;

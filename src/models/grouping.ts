@@ -1,7 +1,11 @@
 import { ThinkingEffort } from "../types/enums.js";
 import type { AntigravityModelConfig, AntigravityRouting, ModelInfoRaw } from "../types/types.js";
 import { isRecord } from "../utils/util.js";
-import { getAntigravityModelCost, RUNTIME_MAX_OUTPUT_TOKENS } from "./models.js";
+import {
+  ANTIGRAVITY_SIDE_TURN_CACHE,
+  getAntigravityModelCost,
+  RUNTIME_MAX_OUTPUT_TOKENS,
+} from "./models.js";
 
 export type AntigravityCatalog = {
   models: AntigravityModelConfig[];
@@ -298,6 +302,7 @@ function synthesizeModel(
         RUNTIME_MAX_OUTPUT_TOKENS[group.publicId] ??
         template?.maxTokens ??
         8192,
+      sideTurnCache: ANTIGRAVITY_SIDE_TURN_CACHE,
     },
     routing,
   };
