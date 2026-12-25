@@ -34,11 +34,122 @@ import {
   type AcpSessionManager,
   type ActiveAcpTurnController,
   type ActiveAcpTurnSink,
+  type HeadlessDeniedNativeTool,
 } from "./session.js";
 
 const MAX_HANDOFF_CHARS = 12_000;
 const MAX_HANDOFF_MSG_CHARS = 1_500;
 const TOOL_BATCH_COALESCE_MS = 35;
+const MAX_HEADLESS_NATIVE_TOOL_RECOVERIES = 2;
+
+const NATIVE_TO_PI_TOOL_CANDIDATES: Record<string, readonly string[]> = {
+  read_file: ["read"],
+  view_file: ["read"],
+  edit_file: ["edit", "write"],
+  replace_file_content: ["edit", "write"],
+  multi_replace_file_content: ["edit", "write"],
+  write_file: ["write", "edit"],
+  write_to_file: ["write", "edit"],
+  run_command: ["bash", "powershell"],
+  execute_command: ["bash", "powershell"],
+  grep_search: ["grep"],
+  find_by_name: ["find"],
+  list_dir: ["ls", "find"],
+  read_url_content: ["read_url_content"],
+};
+
+const NATIVE_KIND_TO_PI_TOOL_CANDIDATES: Record<string, readonly string[]> = {
+  read: ["read"],
+  edit: ["edit", "write"],
+  execute: ["bash", "powershell"],
+  search: ["grep", "find"],
+};
+
+/**
+ * Map a blocked native `agy` tool call to its matching Pi tool name on the
+ * loopback MCP bridge, if that Pi tool is enabled in the active session.
+ */
+export function resolveBridgedPiToolForNativeCall(
+  tool: HeadlessDeniedNativeTool,
+  bridgedToolNames: ReadonlySet<string>,
+): string | undefined {
+  const nameKey = tool.name.trim().toLowerCase();
+  const byName = NATIVE_TO_PI_TOOL_CANDIDATES[nameKey];
+  if (byName) {
+    return byName.find((candidate) => bridgedToolNames.has(candidate));
+  }
+  if (bridgedToolNames.has(nameKey)) {
+    return nameKey;
+  }
+  const kindKey = (tool.kind ?? "").trim().toLowerCase();
+  const byKind = NATIVE_KIND_TO_PI_TOOL_CANDIDATES[kindKey];
+  if (byKind) {
+    return byKind.find((candidate) => bridgedToolNames.has(candidate));
+  }
+  return undefined;
+}
+
+/**
+ * Build a compact in-session continuation prompt when `agy acp` ends a headless
+ * turn silently (`end_turn` with empty text) after a built-in tool permission
+ * request was auto-cancelled. Reusing the same ACP session keeps prompt cache
+ * warm while steering the model back onto Pi's MCP tool bridge.
+ */
+export function buildHeadlessNativeToolRecoveryPrompt(
+  denied: readonly HeadlessDeniedNativeTool[],
+  bridgedToolNames: readonly string[],
+  bridgeServerName = "pi",
+): string {
+  const bridgedSet = new Set(bridgedToolNames);
+  const seen = new Set<string>();
+  const mappings: string[] = [];
+
+  for (const item of denied) {
+    const key = `${item.name.toLowerCase()}|${(item.kind ?? "").toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const piTool = resolveBridgedPiToolForNativeCall(item, bridgedSet);
+    if (piTool) {
+      mappings.push(
+        `- Built-in \`${item.name}\` -> use \`call_mcp_tool(ServerName="${bridgeServerName}", ToolName="${piTool}")\``,
+      );
+    } else {
+      mappings.push(`- Built-in \`${item.name}\` is not allowed in this Pi session`);
+    }
+  }
+
+  const allowedList = bridgedToolNames.join(", ");
+  return [
+    "Your built-in Antigravity tool call was blocked because Pi manages tools in this headless session.",
+    ...mappings,
+    `Continue immediately from your current progress using ONLY the Pi tools on MCP server "${bridgeServerName}" (${allowedList}). Do not call built-in file or shell tools.`,
+  ].join("\n");
+}
+
+function mergeAcpPromptUsage(
+  prior: AcpPromptUsage | undefined,
+  next: AcpPromptUsage | undefined,
+): AcpPromptUsage | undefined {
+  if (!prior) return next;
+  if (!next) return prior;
+  const inputTokens = (prior.inputTokens ?? 0) + (next.inputTokens ?? 0);
+  const outputTokens = (prior.outputTokens ?? 0) + (next.outputTokens ?? 0);
+  const thoughtTokens = (prior.thoughtTokens ?? 0) + (next.thoughtTokens ?? 0);
+  const cachedReadTokens = (prior.cachedReadTokens ?? 0) + (next.cachedReadTokens ?? 0);
+  const cachedWriteTokens = (prior.cachedWriteTokens ?? 0) + (next.cachedWriteTokens ?? 0);
+  const totalTokens =
+    prior.totalTokens !== undefined || next.totalTokens !== undefined
+      ? (prior.totalTokens ?? 0) + (next.totalTokens ?? 0)
+      : inputTokens + outputTokens + thoughtTokens + cachedReadTokens + cachedWriteTokens;
+  return {
+    inputTokens,
+    outputTokens,
+    thoughtTokens,
+    cachedReadTokens,
+    cachedWriteTokens,
+    totalTokens,
+  };
+}
 
 function extractPiTools(context: Context): Tool[] {
   const getCurrentTools = (piAi as { getCurrentTools?: (messages: unknown) => Tool[] })
@@ -492,12 +603,17 @@ export function streamAntigravityAcp(
       stream.push({ type: "start", partial: output });
 
       // Build the multi-turn ACP controller that bridges Pi MCP tool calls cleanly.
+      const bridgedToolNames = manager.mcpBridge.currentTools.map((t) => t.name);
       const suspendedCalls = new Map<string, IncomingPiToolCall>();
+      const deniedNativeTools: HeadlessDeniedNativeTool[] = [];
       let currentSink: ActiveAcpTurnSink | undefined;
       let queuedCalls: IncomingPiToolCall[] = [];
       let batchTimer: ReturnType<typeof setTimeout> | undefined;
       let completedResult: { stopReason?: string; usage?: AcpPromptUsage } | undefined;
       let completedError: { error: Error; aborted: boolean } | undefined;
+      let accumulatedUsage: AcpPromptUsage | undefined;
+      let textEmittedInPrompt = false;
+      let headlessRecoveryAttempts = 0;
       let cancelled = false;
       let cleanedUp = false;
 
@@ -560,6 +676,9 @@ export function streamAntigravityAcp(
         detachSink: () => {
           currentSink = undefined;
         },
+        recordHeadlessDeniedNativeTool: (tool: HeadlessDeniedNativeTool) => {
+          deniedNativeTools.push(tool);
+        },
       };
 
       const unsubUpdates = manager.onSessionUpdate((notification) => {
@@ -579,6 +698,9 @@ export function streamAntigravityAcp(
               isRecord(update.content) && typeof update.content.text === "string"
                 ? sanitizeText(update.content.text)
                 : "";
+            if (text.trim().length > 0) {
+              textEmittedInPrompt = true;
+            }
             currentSink?.onText(text);
             break;
           }
@@ -659,26 +781,72 @@ export function streamAntigravityAcp(
       }
 
       // Launch the ACP prompt in the background; it stays alive across Pi tool turns.
-      void client
-        .prompt({ sessionId, prompt: promptBlocks })
-        .then((result) => {
-          cleanupTurn();
-          if (currentSink) {
-            currentSink.onPromptDone(result);
-          } else {
-            completedResult = result;
-          }
-        })
-        .catch((err: unknown) => {
-          cleanupTurn();
-          const error = err instanceof Error ? err : new Error(String(err));
-          const aborted = cancelled || /\baborted\b/i.test(error.message);
-          if (currentSink) {
-            currentSink.onPromptError(error, aborted);
-          } else {
-            completedError = { error, aborted };
-          }
-        });
+      // When `agy acp` finishes a headless turn with empty text (`end_turn`) right after
+      // a built-in tool permission request was auto-cancelled, recover in-session on the
+      // same `sessionId` (preserving prompt cache) instead of silently emitting an empty stop.
+      const runPromptAttempt = (blocks: AcpPromptBlock[]) => {
+        textEmittedInPrompt = false;
+        void client
+          .prompt({ sessionId, prompt: blocks })
+          .then((result) => {
+            accumulatedUsage = mergeAcpPromptUsage(accumulatedUsage, result.usage);
+            const shouldRecoverHeadlessDenial =
+              !cancelled &&
+              result.stopReason !== "cancelled" &&
+              bridgedToolNames.length > 0 &&
+              deniedNativeTools.length > 0 &&
+              !textEmittedInPrompt &&
+              queuedCalls.length === 0 &&
+              suspendedCalls.size === 0;
+
+            if (shouldRecoverHeadlessDenial) {
+              if (headlessRecoveryAttempts < MAX_HEADLESS_NATIVE_TOOL_RECOVERIES) {
+                headlessRecoveryAttempts += 1;
+                const snapshot = deniedNativeTools.splice(0, deniedNativeTools.length);
+                const recoveryPrompt = buildHeadlessNativeToolRecoveryPrompt(
+                  snapshot,
+                  bridgedToolNames,
+                  manager.mcpBridge.name,
+                );
+                runPromptAttempt([{ type: "text", text: recoveryPrompt }]);
+                return;
+              }
+
+              const blockedNames = [...new Set(deniedNativeTools.map((d) => d.name))].join(", ");
+              const error = new Error(
+                `Antigravity ACP ended turn after headless permission denial for built-in tool(s): ${blockedNames}. ` +
+                  `Use Pi MCP tools (ServerName="${manager.mcpBridge.name}") or set ANTIGRAVITY_ACP_AUTO_APPROVE=1.`,
+              );
+              cleanupTurn();
+              if (currentSink) {
+                currentSink.onPromptError(error, false);
+              } else {
+                completedError = { error, aborted: false };
+              }
+              return;
+            }
+
+            cleanupTurn();
+            const finalResult = { ...result, usage: accumulatedUsage ?? result.usage };
+            if (currentSink) {
+              currentSink.onPromptDone(finalResult);
+            } else {
+              completedResult = finalResult;
+            }
+          })
+          .catch((err: unknown) => {
+            cleanupTurn();
+            const error = err instanceof Error ? err : new Error(String(err));
+            const aborted = cancelled || /\baborted\b/i.test(error.message);
+            if (currentSink) {
+              currentSink.onPromptError(error, aborted);
+            } else {
+              completedError = { error, aborted };
+            }
+          });
+      };
+
+      runPromptAttempt(promptBlocks);
 
       await waitPromise;
     } catch (error) {
