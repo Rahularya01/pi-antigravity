@@ -55,7 +55,12 @@ export {
   type JsonRpcRequest,
   type JsonRpcResponse,
 } from "./protocol.js";
-export { buildPriorContextHandoff, streamAntigravityAcp } from "./provider.js";
+export {
+  buildHeadlessNativeToolRecoveryPrompt,
+  buildPriorContextHandoff,
+  resolveBridgedPiToolForNativeCall,
+  streamAntigravityAcp,
+} from "./provider.js";
 export {
   AcpSessionManager,
   convertPiMcpServersToAcp,
@@ -64,6 +69,7 @@ export {
   type AcpSessionSnapshot,
   type ActiveAcpTurnController,
   type ActiveAcpTurnSink,
+  type HeadlessDeniedNativeTool,
 } from "./session.js";
 export {
   IMAGE_ASPECT_RATIOS,

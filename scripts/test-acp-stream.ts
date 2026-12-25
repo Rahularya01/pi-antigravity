@@ -3,9 +3,11 @@ import type { Api, Context, Model, Tool } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   AcpSessionManager,
+  buildHeadlessNativeToolRecoveryPrompt,
   buildPriorContextHandoff,
   filterPiToolsForAcpBridge,
   isInternalPiMcpToolCall,
+  resolveBridgedPiToolForNativeCall,
   streamAntigravityAcp,
 } from "../src/acp/index.js";
 import { ANTIGRAVITY_API } from "../src/types/types.js";
@@ -451,6 +453,285 @@ try {
   assert.equal(bridgeManager.getSnapshot().piToolsBridged, 1);
 } finally {
   await bridgeManager.shutdown();
+}
+
+// 6. Pure helpers for headless native-tool denial recovery
+assert.equal(
+  resolveBridgedPiToolForNativeCall({ name: "edit_file", kind: "edit" }, new Set(["read", "edit"])),
+  "edit",
+);
+assert.equal(
+  resolveBridgedPiToolForNativeCall(
+    { name: "write_file", kind: "edit" },
+    new Set(["read", "write"]),
+  ),
+  "write",
+);
+assert.equal(
+  resolveBridgedPiToolForNativeCall(
+    { name: "run_command", kind: "execute" },
+    new Set(["read", "edit"]),
+  ),
+  undefined,
+);
+const recPrompt = buildHeadlessNativeToolRecoveryPrompt(
+  [
+    { name: "edit_file", kind: "edit" },
+    { name: "run_command", kind: "execute" },
+  ],
+  ["read", "edit"],
+  "pi",
+);
+assert.match(recPrompt, /ToolName="edit"/);
+assert.match(recPrompt, /run_command.*not allowed/);
+
+// 7. Headless native-tool denial in-session recovery:
+//    Mock ACP server calls Pi MCP `read`, then attempts built-in `edit_file` (which triggers
+//    headless auto-cancel -> silent empty `end_turn`). `pi-antigravity` recovers in the SAME
+//    sessionId so prompt cache stays warm, steering the model to call Pi MCP `edit` instead.
+const HEADLESS_RECOVERY_SERVER = `
+let buf = "";
+let piServer = null;
+let pendingPerm = null;
+let promptCount = 0;
+let sessionCount = 0;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+async function callPiMcp(method, params, id) {
+  const headers = { "Content-Type": "application/json" };
+  for (const h of piServer.headers || []) headers[h.name] = h.value;
+  const res = await fetch(piServer.url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+  });
+  return res.json();
+}
+
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  const lines = buf.split("\\n");
+  buf = lines.pop() || "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+    } else if (msg.method === "session/new") {
+      sessionCount += 1;
+      piServer = (msg.params.mcpServers || []).find((s) => s.name === "pi");
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "rec-s-" + sessionCount, configOptions: [] } });
+    } else if (msg.method === "session/close" || msg.method === "session/set_model") {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/prompt") {
+      promptCount += 1;
+      const sid = msg.params.sessionId;
+      const text = (msg.params.prompt || []).map((b) => b.text || "").join("\\n");
+      if (text.includes("ALWAYS_DENY")) {
+        pendingPerm = { promptId: msg.id, sid, usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } };
+        send({
+          jsonrpc: "2.0",
+          id: "perm-" + promptCount,
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { toolCallId: "native-w-" + promptCount, name: "write_file", kind: "edit" },
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          },
+        });
+        continue;
+      }
+      if (promptCount === 1) {
+        (async () => {
+          await callPiMcp("tools/call", { name: "read", arguments: { path: "kernel.cpp" } }, 10);
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Ready to edit." } } },
+          });
+          pendingPerm = { promptId: msg.id, sid, usage: { inputTokens: 100, outputTokens: 20, cachedReadTokens: 40, totalTokens: 160 } };
+          send({
+            jsonrpc: "2.0",
+            id: "perm-1",
+            method: "session/request_permission",
+            params: {
+              sessionId: sid,
+              toolCall: { toolCallId: "native-e-1", name: "edit_file", kind: "edit" },
+              options: [
+                { optionId: "allow", name: "Allow", kind: "allow_once" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" },
+              ],
+            },
+          });
+        })().catch((err) => send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: String(err) } }));
+      } else if (text.includes('ToolName="edit"')) {
+        (async () => {
+          const editRes = await callPiMcp("tools/call", { name: "edit", arguments: { path: "kernel.cpp", patch: "ok" } }, 11);
+          const editText = editRes.result?.content?.[0]?.text || "";
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "recovered:sessions=" + sessionCount + ";prompts=" + promptCount + ";edit=" + editText },
+              },
+            },
+          });
+          send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { stopReason: "end_turn", usage: { inputTokens: 30, outputTokens: 10, cachedReadTokens: 120, totalTokens: 160 } },
+          });
+        })().catch((err) => send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: String(err) } }));
+      } else {
+        // Fallback for ALWAYS_DENY recovery prompts: keep attempting native write_file -> empty end_turn
+        pendingPerm = { promptId: msg.id, sid, usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } };
+        send({
+          jsonrpc: "2.0",
+          id: "perm-" + promptCount,
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { toolCallId: "native-w-" + promptCount, name: "write_file", kind: "edit" },
+            options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+          },
+        });
+      }
+    } else if (pendingPerm && typeof msg.id === "string" && msg.id.startsWith("perm-")) {
+      const p = pendingPerm;
+      pendingPerm = null;
+      // Mirror real agy acp behavior: immediately finish with empty end_turn after permission cancel/deny.
+      send({ jsonrpc: "2.0", id: p.promptId, result: { stopReason: "end_turn", usage: p.usage } });
+    }
+  }
+});
+`;
+
+const editTools: Tool[] = [
+  {
+    name: "read",
+    description: "Read a file",
+    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+  },
+  {
+    name: "edit",
+    description: "Edit a file",
+    parameters: {
+      type: "object",
+      properties: { path: { type: "string" }, patch: { type: "string" } },
+      required: ["path"],
+    },
+  },
+  {
+    name: "write",
+    description: "Write a file",
+    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+  },
+];
+
+const recoveryManager = new AcpSessionManager({
+  clientOptions: { binary: process.execPath, args: ["-e", HEADLESS_RECOVERY_SERVER] },
+  autoApprove: false,
+});
+recoveryManager.ui.setContext({ ...mockCtx, hasUI: false });
+try {
+  // Turn 1: Pi receives `read` tool call
+  const rCtx1: Context = {
+    tools: editTools,
+    messages: [{ role: "user", content: "Patch kernel.cpp", timestamp: 1 }],
+  };
+  const rRes1 = await streamAntigravityAcp(mockModel, rCtx1, undefined, recoveryManager).result();
+  assert.equal(rRes1.stopReason, "toolUse");
+  const readCall = rRes1.content.find((b) => b.type === "toolCall");
+  assert.ok(readCall && readCall.type === "toolCall" && readCall.name === "read");
+
+  // Turn 2: Pi returns `read` toolResult -> server tries built-in `edit_file` (headless denied ->
+  // silent empty end_turn) -> pi-antigravity recovers in-session -> server calls Pi MCP `edit`!
+  const rCtx2: Context = {
+    tools: editTools,
+    messages: [
+      ...rCtx1.messages,
+      rRes1,
+      {
+        role: "toolResult",
+        toolCallId: readCall.id,
+        toolName: "read",
+        content: [{ type: "text", text: "int x = 1;" }],
+        isError: false,
+        timestamp: 2,
+      },
+    ],
+  };
+  const rRes2 = await streamAntigravityAcp(mockModel, rCtx2, undefined, recoveryManager).result();
+  assert.equal(rRes2.stopReason, "toolUse", "headless denial recovers into Pi MCP edit toolCall");
+  const editCall = rRes2.content.find((b) => b.type === "toolCall");
+  assert.ok(editCall && editCall.type === "toolCall" && editCall.name === "edit");
+  assert.equal(recoveryManager.getSnapshot().sessionId, "rec-s-1", "reuses same ACP sessionId");
+
+  // Turn 3: Pi returns `edit` toolResult -> ACP finishes cleanly with summed usage
+  const rCtx3: Context = {
+    tools: editTools,
+    messages: [
+      ...rCtx2.messages,
+      rRes2,
+      {
+        role: "toolResult",
+        toolCallId: editCall.id,
+        toolName: "edit",
+        content: [{ type: "text", text: "applied" }],
+        isError: false,
+        timestamp: 3,
+      },
+    ],
+  };
+  const rRes3 = await streamAntigravityAcp(mockModel, rCtx3, undefined, recoveryManager).result();
+  assert.equal(rRes3.stopReason, "stop");
+  const rText = rRes3.content.find((b) => b.type === "text");
+  assert.ok(rText && rText.type === "text");
+  assert.equal(rText.text, "recovered:sessions=1;prompts=2;edit=applied");
+  assert.equal(rRes3.usage.input, 130);
+  assert.equal(rRes3.usage.output, 30);
+  assert.equal(rRes3.usage.cacheRead, 160);
+
+  // 8. Exhausted recovery retries surface explicit error instead of silent empty stop
+  const rCtx4: Context = {
+    tools: editTools,
+    messages: [...rCtx3.messages, rRes3, { role: "user", content: "ALWAYS_DENY", timestamp: 4 }],
+  };
+  const rRes4 = await streamAntigravityAcp(mockModel, rCtx4, undefined, recoveryManager).result();
+  assert.equal(rRes4.stopReason, "error");
+  assert.match(rRes4.errorMessage ?? "", /headless permission denial.*write_file/i);
+} finally {
+  await recoveryManager.shutdown();
+}
+
+// 9. Interactive user cancellation must NOT trigger automatic headless recovery
+const interactiveCancelManager = new AcpSessionManager({
+  clientOptions: { binary: process.execPath, args: ["-e", HEADLESS_RECOVERY_SERVER] },
+  autoApprove: false,
+});
+interactiveCancelManager.ui.setContext({
+  ...mockCtx,
+  hasUI: true,
+  ui: {
+    ...mockCtx.ui,
+    select: async () => undefined,
+  },
+});
+try {
+  const iCtx: Context = {
+    tools: editTools,
+    messages: [{ role: "user", content: "ALWAYS_DENY", timestamp: 1 }],
+  };
+  const iRes = await streamAntigravityAcp(mockModel, iCtx, undefined, interactiveCancelManager).result();
+  assert.equal(iRes.stopReason, "stop", "interactive user cancellation is respected without recovery");
+} finally {
+  await interactiveCancelManager.shutdown();
 }
 
 console.log("acp stream, ui bridge & Pi MCP tool loop tests: passed");

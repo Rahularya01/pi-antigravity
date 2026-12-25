@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Headless ACP native-tool denial recovery:** When `agy acp` attempts a built-in tool (such as `edit_file` or `write_file`) in headless mode (`!ctx.hasUI && !autoApprove`), `ui.requestPermission()` fails closed and `agy acp` terminates the prompt with an empty `end_turn` — previously surfaced to Pi as a silent, empty `StopReason.Stop`. `pi-antigravity` now tracks headless native-tool denials on the active turn and automatically sends a compact in-session continuation prompt on the same ACP `sessionId` (preserving prompt cache and Pi's tool/safety boundaries, bounded to 2 attempts) steering the model back onto Pi's MCP tool bridge, or finishes with an explicit `StopReason.Error` if denials persist.
+
 ## [0.17.0] - 2026-12-11
 
 ### Added

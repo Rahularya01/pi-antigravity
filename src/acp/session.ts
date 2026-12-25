@@ -41,6 +41,12 @@ export type AcpSessionSnapshot = {
   piToolsBridged: number;
 };
 
+export type HeadlessDeniedNativeTool = {
+  name: string;
+  kind?: string;
+  title?: string;
+};
+
 /**
  * In-flight ACP `session/prompt` turn that may span multiple Pi `streamSimple`
  * invocations as `agy acp` calls Pi tools via the local `pi` MCP bridge.
@@ -51,6 +57,7 @@ export type ActiveAcpTurnController = {
   cancel: (reason?: string) => void;
   attachSink: (sink: ActiveAcpTurnSink) => void;
   detachSink: () => void;
+  recordHeadlessDeniedNativeTool?: (tool: HeadlessDeniedNativeTool) => void;
 };
 
 export type ActiveAcpTurnSink = {
@@ -567,10 +574,24 @@ export class AcpSessionManager {
       if (isInternalPiMcpToolCall(params.toolCall, this.mcpBridge.name)) {
         return pickAllowPermission(params);
       }
-      return this.ui.requestPermission(params, {
+      const decision = await this.ui.requestPermission(params, {
         autoApprove: this.autoApprove,
         signal: this.activeTurnAbortSignal,
       });
+      if (
+        !this.ui.context?.hasUI &&
+        !this.autoApprove &&
+        decision.outcome.outcome === "cancelled"
+      ) {
+        const nativeName =
+          params.toolCall?.name || params.toolCall?.title || params.toolCall?.kind || "native_tool";
+        this.activeTurn?.recordHeadlessDeniedNativeTool?.({
+          name: nativeName,
+          kind: params.toolCall?.kind,
+          title: params.toolCall?.title,
+        });
+      }
+      return decision;
     });
 
     this.unsubscribeUpdates = client.onSessionUpdate((notification) => {
