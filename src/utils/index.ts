@@ -1,3 +1,3 @@
-export * from "./util.js";
-export * from "./security.js";
-export * from "./text.js";
+export * from "./util.ts";
+export * from "./security.ts";
+export * from "./text.ts";

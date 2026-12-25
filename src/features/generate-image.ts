@@ -5,8 +5,8 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { generateAcpImage, IMAGE_ASPECT_RATIOS } from "../acp/index.js";
-import { extraToolExposure, isExtraToolEnabled, redactSecrets } from "../utils/index.js";
+import { generateAcpImage, IMAGE_ASPECT_RATIOS } from "../acp/index.ts";
+import { extraToolExposure, isExtraToolEnabled, redactSecrets } from "../utils/index.ts";
 
 export default function (pi: ExtensionAPI): void {
   if (!isExtraToolEnabled("IMAGE")) return;

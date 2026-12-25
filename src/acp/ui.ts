@@ -1,13 +1,13 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { redactSecrets } from "../utils/security.js";
-import { cleanText } from "../utils/text.js";
-import { isRecord } from "../utils/util.js";
+import { redactSecrets } from "../utils/security.ts";
+import { cleanText } from "../utils/text.ts";
+import { isRecord } from "../utils/util.ts";
 import type {
   AcpPermissionOption,
   AcpRequestPermissionParams,
   AcpRequestPermissionResult,
   AcpToolLocation,
-} from "./protocol.js";
+} from "./protocol.ts";
 
 const WIDGET_KEY = "antigravity-acp";
 const STATUS_KEY = "antigravity";

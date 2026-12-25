@@ -36,17 +36,17 @@ import {
   setAgyCreditsEnabled,
   shutdownScopedAcpHelper,
   streamAntigravityAcp,
-} from "./acp/index.js";
-import { getLastDiagnostics } from "./diagnostics/index.js";
+} from "./acp/index.ts";
+import { getLastDiagnostics } from "./diagnostics/index.ts";
 import {
   applyAntigravityCatalog,
   getCurrentAntigravityCatalog,
   PROVIDER_ID,
   PROVIDER_NAME,
   resolvedCatalog,
-} from "./models/index.js";
-import { ANTIGRAVITY_API, type AntigravityStreamOptions } from "./types/types.js";
-import { isRecord, redactSecrets } from "./utils/index.js";
+} from "./models/index.ts";
+import { ANTIGRAVITY_API, type AntigravityStreamOptions } from "./types/types.ts";
+import { isRecord, redactSecrets } from "./utils/index.ts";
 
 const ACP_SESSION_ENTRY_TYPE = "antigravity-acp-session";
 const ACP_BASE_URL = "https://antigravity.google";

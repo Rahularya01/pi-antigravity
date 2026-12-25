@@ -1,14 +1,14 @@
 import type { Tool } from "@earendil-works/pi-ai";
 import type { RegisteredMcpServer } from "@earendil-works/pi-coding-agent";
-import { getAntigravityRequestModelId } from "../models/models.js";
-import { isRecord } from "../utils/util.js";
+import { getAntigravityRequestModelId } from "../models/models.ts";
+import { isRecord } from "../utils/util.ts";
 import {
   PiMcpToolBridge,
   buildPiToolsSystemPromptAppend,
   filterPiToolsForAcpBridge,
   type IncomingPiToolCall,
-} from "./mcp-bridge.js";
-import { AcpClient, type AcpClientOptions, type AcpSessionUpdateHandler } from "./process.js";
+} from "./mcp-bridge.ts";
+import { AcpClient, type AcpClientOptions, type AcpSessionUpdateHandler } from "./process.ts";
 import type {
   AcpConfigOption,
   AcpMcpServer,
@@ -16,9 +16,9 @@ import type {
   AcpRequestPermissionParams,
   AcpRequestPermissionResult,
   AcpSessionUpdateNotification,
-} from "./protocol.js";
-import { isAcpAutoApproveEnabled, resolveAcpInitialMode, type AcpMode } from "./transport.js";
-import { AcpUiBridge } from "./ui.js";
+} from "./protocol.ts";
+import { isAcpAutoApproveEnabled, resolveAcpInitialMode, type AcpMode } from "./transport.ts";
+import { AcpUiBridge } from "./ui.ts";
 
 export type AcpAvailableCommand = {
   name: string;

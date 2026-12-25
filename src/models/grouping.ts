@@ -1,7 +1,7 @@
-import { ThinkingEffort } from "../types/enums.js";
-import type { AntigravityModelConfig, AntigravityRouting, ModelInfoRaw } from "../types/types.js";
-import { isRecord } from "../utils/util.js";
-import { getAntigravityModelCost, RUNTIME_MAX_OUTPUT_TOKENS } from "./models.js";
+import { ThinkingEffort } from "../types/enums.ts";
+import type { AntigravityModelConfig, AntigravityRouting, ModelInfoRaw } from "../types/types.ts";
+import { isRecord } from "../utils/util.ts";
+import { getAntigravityModelCost, RUNTIME_MAX_OUTPUT_TOKENS } from "./models.ts";
 
 export type AntigravityCatalog = {
   models: AntigravityModelConfig[];

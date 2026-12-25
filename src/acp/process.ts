@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { redactSecrets } from "../utils/security.js";
-import { isRecord } from "../utils/util.js";
+import { redactSecrets } from "../utils/security.ts";
+import { isRecord } from "../utils/util.ts";
 import {
   AcpRpcConnection,
   type AcpConfigOption,
@@ -14,8 +14,8 @@ import {
   type AcpSessionNewParams,
   type AcpSessionNewResult,
   type AcpSessionUpdateNotification,
-} from "./protocol.js";
-import { isAcpSandboxEnabled, resolveAcpAddDirs, resolveAgyBinary } from "./transport.js";
+} from "./protocol.ts";
+import { isAcpSandboxEnabled, resolveAcpAddDirs, resolveAgyBinary } from "./transport.ts";
 
 const DEFAULT_CLIENT_NAME = "pi-antigravity";
 const DEFAULT_CLIENT_VERSION = "0.17.0";

@@ -7,7 +7,7 @@ import type {
   ToolCall,
 } from "@earendil-works/pi-ai";
 import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
-import type { GeminiRole, GeminiToolCallingMode, ThinkingEffort, ToolChoice } from "./enums.js";
+import type { GeminiRole, GeminiToolCallingMode, ThinkingEffort, ToolChoice } from "./enums.ts";
 
 // OAuth & Auth Types
 export type AntigravityOAuthCredentials = OAuthCredentials & {

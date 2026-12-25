@@ -1,6 +1,6 @@
-import type { AntigravityModelConfig, AntigravityRouting, ThinkingWire } from "../types/types.js";
-import { ThinkingEffort } from "../types/enums.js";
-import type { AntigravityCatalog } from "./grouping.js";
+import type { AntigravityModelConfig, AntigravityRouting, ThinkingWire } from "../types/types.ts";
+import { ThinkingEffort } from "../types/enums.ts";
+import type { AntigravityCatalog } from "./grouping.ts";
 
 export const PROVIDER_ID = "antigravity";
 export const PROVIDER_NAME = "Antigravity";

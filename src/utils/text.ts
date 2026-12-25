@@ -12,7 +12,7 @@
  * an end that must stay inside a limit moves back, a range end moves forward, and a
  * range start moves back.
  */
-import { sanitizeText } from "./util.js";
+import { sanitizeText } from "./util.ts";
 
 /** Replace lone surrogates with U+FFFD. One code unit in, one code unit out. */
 export function repairText(text: string): string {
