@@ -1,8 +1,8 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { JsonObject, Tool } from "@earendil-works/pi-ai";
-import { isRecord } from "../utils/util.js";
-import type { AcpMcpServer } from "./protocol.js";
+import { isRecord } from "../utils/util.ts";
+import type { AcpMcpServer } from "./protocol.ts";
 
 export type McpToolCallResult = {
   content: Array<

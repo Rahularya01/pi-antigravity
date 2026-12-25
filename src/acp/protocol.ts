@@ -1,5 +1,5 @@
 import type { Readable, Writable } from "node:stream";
-import { isRecord } from "../utils/util.js";
+import { isRecord } from "../utils/util.ts";
 
 export type JsonRpcId = number | string;
 

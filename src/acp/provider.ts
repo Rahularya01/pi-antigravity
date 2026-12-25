@@ -21,20 +21,20 @@ import {
   setLastLatencyMs,
   setLastResolvedRuntimeModel,
   setLastStatus,
-} from "../diagnostics/diagnostics.js";
-import { StopReason } from "../types/enums.js";
-import type { AntigravityStreamOptions } from "../types/types.js";
-import { redactSecrets } from "../utils/security.js";
-import { cleanText } from "../utils/text.js";
-import { isRecord, sanitizeText } from "../utils/util.js";
-import type { IncomingPiToolCall, McpToolCallResult } from "./mcp-bridge.js";
-import type { AcpPromptBlock, AcpPromptUsage, AcpSessionUpdate } from "./protocol.js";
+} from "../diagnostics/diagnostics.ts";
+import { StopReason } from "../types/enums.ts";
+import type { AntigravityStreamOptions } from "../types/types.ts";
+import { redactSecrets } from "../utils/security.ts";
+import { cleanText } from "../utils/text.ts";
+import { isRecord, sanitizeText } from "../utils/util.ts";
+import type { IncomingPiToolCall, McpToolCallResult } from "./mcp-bridge.ts";
+import type { AcpPromptBlock, AcpPromptUsage, AcpSessionUpdate } from "./protocol.ts";
 import {
   isInternalPiMcpToolCall,
   type AcpSessionManager,
   type ActiveAcpTurnController,
   type ActiveAcpTurnSink,
-} from "./session.js";
+} from "./session.ts";
 
 const MAX_HANDOFF_CHARS = 12_000;
 const MAX_HANDOFF_MSG_CHARS = 1_500;

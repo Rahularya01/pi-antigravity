@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { getModelEnum } from "../models/models.js";
+import { getModelEnum } from "../models/models.ts";
 
 export function antigravityEnv(name: string): string | undefined {
   return process.env[`ANTIGRAVITY_${name}`] || process.env[`NOAGY_${name}`];

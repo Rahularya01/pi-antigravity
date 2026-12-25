@@ -6,9 +6,9 @@ import { join } from "node:path";
 import { createDocument } from "@mixmark-io/domino";
 import TurndownService from "turndown";
 import { gfm } from "turndown-plugin-gfm";
-import { redactSecrets } from "../utils/security.js";
-import { cleanText } from "../utils/text.js";
-import { antigravityEnv } from "../utils/util.js";
+import { redactSecrets } from "../utils/security.ts";
+import { cleanText } from "../utils/text.ts";
+import { antigravityEnv } from "../utils/util.ts";
 
 const DEFAULT_MAX_CHARS = 60_000;
 const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
