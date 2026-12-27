@@ -130,6 +130,11 @@ import {
   const ids = catalog.models.map((m) => m.id).sort();
   assert.deepEqual(ids, ["claude-sonnet-5-5", "gemini-4-neon"]);
   assert.equal(catalog.routing["gemini-4-neon"]?.routing?.xhigh, "gemini-4-neon-xhigh");
+  assert.deepEqual(
+    catalog.models.filter((model) => model.sideTurnCache !== "never"),
+    [],
+    "Discovered models keep sideTurnCache: never so hosts never fork the shared ACP session",
+  );
 
   const formatted = formatAcpModelsList(parsed);
   assert.match(formatted, /antigravity\/gemini-4-neon/);

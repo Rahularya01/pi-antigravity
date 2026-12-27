@@ -1,9 +1,19 @@
-import type { AntigravityModelConfig, AntigravityRouting, ThinkingWire } from "../types/types.js";
-import { ThinkingEffort } from "../types/enums.js";
-import type { AntigravityCatalog } from "./grouping.js";
+import type { AntigravityModelConfig, AntigravityRouting, ThinkingWire } from "../types/types.ts";
+import { ThinkingEffort } from "../types/enums.ts";
+import type { AntigravityCatalog } from "./grouping.ts";
 
 export const PROVIDER_ID = "antigravity";
 export const PROVIDER_NAME = "Antigravity";
+
+/**
+ * Antigravity serves every turn from one stateful ACP session. A side turn that
+ * reuses the session's model (omp's `title-fork`, recaps, predictions, …) sends
+ * its `session/prompt` while the main turn still owns the session, so the CLI
+ * answers `the running prompt is being cancelled; wait for it to finish, then
+ * send this prompt again`. Tell hosts that read `sideTurnCache` that forked side
+ * turns cannot share this transport's cache.
+ */
+export const ANTIGRAVITY_SIDE_TURN_CACHE = "never" as const;
 
 /**
  * Public selectable model IDs → backend request model IDs by thinking effort.
@@ -391,6 +401,21 @@ export function getCurrentAntigravityRouting(): Record<string, AntigravityRoutin
 
 export function getCurrentAntigravityCatalog(): AntigravityCatalog {
   return { models: currentModels, routing: currentRouting };
+}
+
+/**
+ * Attach the transport's side-turn capability to a model entry. Hosts that predate
+ * `sideTurnCache` simply keep an unknown field.
+ */
+export function withSideTurnCache(model: AntigravityModelConfig): AntigravityModelConfig {
+  return { ...model, sideTurnCache: ANTIGRAVITY_SIDE_TURN_CACHE };
+}
+
+/** Stamp every model of a catalog with the transport's side-turn capability. */
+export function stampSideTurnCache(
+  models: readonly AntigravityModelConfig[],
+): AntigravityModelConfig[] {
+  return models.map(withSideTurnCache);
 }
 
 export function applyAntigravityCatalog(catalog: AntigravityCatalog): void {

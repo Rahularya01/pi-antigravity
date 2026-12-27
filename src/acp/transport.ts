@@ -1,7 +1,7 @@
 import { accessSync, constants, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
-import { antigravityEnv } from "../utils/util.js";
+import { antigravityEnv } from "../utils/util.ts";
 
 /**
  * Marker API key value used by Pi when the `antigravity` provider runs over

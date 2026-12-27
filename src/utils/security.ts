@@ -1,4 +1,4 @@
-import { antigravityEnv, isRecord } from "./util.js";
+import { antigravityEnv, isRecord } from "./util.ts";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const ALLOWED_API_HOST_SUFFIXES = [".googleapis.com", ".sandbox.googleapis.com"];

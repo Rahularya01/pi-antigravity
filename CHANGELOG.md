@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-27
+
+### Added
+
+- **ACP `onPayload` hook:** Await `options.onPayload(undefined, model)` before dispatching ACP prompts (for both fresh and suspended continuation turns), aborting cleanly if `options.signal` fires while waiting and suppressing late rejections so Pi extensions (`before_provider_request`) can observe or gate Antigravity ACP turns (#183).
+- **Opt-in Pi rules forwarding (`ANTIGRAVITY_FORWARD_PI_RULES`):** Forward global `~/.pi/agent/AGENTS.md` (when present in Pi's `context.systemPrompt`, keeping isolated subagent workers scoped) with `1`/`global`, or Pi's custom `context.systemPrompt` minus auto-discovered project `AGENTS.md`/`GEMINI.md` files with `system`/`all`, via `_meta.antigravity.systemPrompt.append` (#192).
+- **Side-turn cache capability (`sideTurnCache: "never"`):** Declare `sideTurnCache: "never"` on static, discovered, cached, and refreshed models so hosts such as Oh My Pi stop forking side turns (`title-fork`, recaps, predictions) onto the shared stateful ACP session (#187).
+
+### Changed
+
+- **Faster extension loading:** Import local TypeScript modules under `src/` with explicit `.ts` suffixes and enable `allowImportingTsExtensions` so Pi's `jiti` loader resolves them directly without slow `.js` -> `.ts` fallback probing (#190).
+- **Documentation & dependencies:** Updated `actions/setup-node` to `v7.2.0` (#177), `@mixmark-io/domino` to `2.3.0` (#186), and dev dependencies (`@earendil-works/pi-ai` / `pi-coding-agent` `^1.8.0`, `@types/node` `^26.6.11`, `eslint` `^10.16.0`, `eslint-config-prettier` `^10.1.9`, `globals` `^17.15.0`, `prettier` `^3.10.2`, `typebox` `^1.4.8`, `typescript-eslint` `^8.74.0`) (#174). Clarified Google Antigravity ToS wording (#154) and noted current `text`/`image` ACP prompt support (#164) in `README.md`.
+
+### Fixed
+
+- **ACP context usage reporting:** Handle `usage_update` frames and normalize cumulative multi-round `session/prompt` token totals (including built-in tool rounds) to live context occupancy while preserving raw per-turn cost calculation and genuine context-overflow signaling (#178, #179).
+- **ACP mid-turn steering and cancellation race:** Resume suspended Pi MCP tool calls even when steered `user` messages (text and/or images) follow `toolResult`, await `session/cancel` settlement with bounded retry on transient cancellation errors, and forward all consecutive trailing `user` messages on fresh turns (#175, #180).
+- **ACP out-of-band helper isolation & shutdown safety:** Route background extension calls (such as session namers or post-turn classifiers) onto an isolated tool-bridge-free ACP session, guard turn cleanup by ownership, clear the bridge handler before releasing ownership, add `shutdownGeneration` guards across session setup, and wait for SIGKILL exit confirmation on concurrent `stop()` calls (#181).
+- **ACP tool bridge IDs, inline schemas, and spill-file hiding:** Use UUID-based `pi_acp_<uuid>` tool call IDs, embed compact Pi tool parameter schemas in the ACP system prompt append (preferring Pi's `web_search` tool when bridged), pass `_meta` on `session/load`, emit `start` immediately with `setImmediate` tool-batch coalescing, reject `..` path traversal in internal MCP approval checks, and hide internal `agy` spill-file reads from the widget without bypassing approval (#182).
+- **ACP compaction reset and handoff limits:** Skip resuming stale persisted ACP sessions across newer `compaction` or `branch_summary` entries, hook `session_compact` and invoke a reset callback inside `resetSession()`, suppress stale resume after explicit resets or tree navigation, record first-message fingerprints on dispatch without inflating completed turn counts, and pin `prior[0]` (compaction summary) within raised `buildPriorContextHandoff` limits (`48k` total / `24k` per message) (#184, #185).
+- **Stalled ACP prompt watchdog:** Cancel a stuck `agy acp` prompt and return a provider error when no ACP update arrives for `ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS` (default `300000` ms; `0` disables; clamped to Node's max timer delay). Pauses while Pi runs bridged tool calls or awaits interactive permission prompts, and resets on activity during resumed turns (#188).
+- **Long-session context-size guard:** Trigger Pi compaction after `agent_settled` when the active Antigravity transcript reaches 80% of the model context window (override with `ANTIGRAVITY_CONTEXT_GUARD_TOKENS`; `0` disables), resetting the consecutive failure counter after a successful compaction (#189).
+- **Headless native-tool permission denial recovery:** When `agy acp` ends a headless turn silently (`end_turn` with empty text) after a built-in tool permission request was auto-cancelled while Pi tools are bridged, retry in-session on the same `sessionId` (up to 2 attempts, preserving prompt cache and recommending only tools in the current turn's allowlist) and surface an explicit error with preserved accumulated usage if denials persist (#191).
+
 ## [0.17.0] - 2026-12-11
 
 ### Added

@@ -1,2 +1,2 @@
-export * from "./models.js";
-export * from "./grouping.js";
+export * from "./models.ts";
+export * from "./grouping.ts";

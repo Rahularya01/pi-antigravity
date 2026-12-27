@@ -1,11 +1,11 @@
 import { spawn } from "node:child_process";
-import { buildAntigravityCatalog, type AntigravityCatalog } from "../models/grouping.js";
-import { ANTIGRAVITY_MODELS, ANTIGRAVITY_ROUTING } from "../models/models.js";
-import type { ModelInfoRaw } from "../types/types.js";
-import { redactSecrets } from "../utils/security.js";
-import type { AcpConfigOption, AcpModelInfo } from "./protocol.js";
-import { AcpClient } from "./process.js";
-import { resolveAgyBinary } from "./transport.js";
+import { buildAntigravityCatalog, type AntigravityCatalog } from "../models/grouping.ts";
+import { ANTIGRAVITY_MODELS, ANTIGRAVITY_ROUTING } from "../models/models.ts";
+import type { ModelInfoRaw } from "../types/types.ts";
+import { redactSecrets } from "../utils/security.ts";
+import type { AcpConfigOption, AcpModelInfo } from "./protocol.ts";
+import { AcpClient } from "./process.ts";
+import { resolveAgyBinary } from "./transport.ts";
 
 const CLI_COMMAND_TIMEOUT_MS = 15_000;
 

@@ -7,6 +7,7 @@
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "esModuleInterop": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
@@ -22,6 +23,8 @@
     "scripts/test-acp-protocol.ts",
     "scripts/test-acp-stream.ts",
     "scripts/test-acp-features.ts",
-    "scripts/test-provider-registration.ts"
+    "scripts/test-provider-registration.ts",
+    "scripts/test-context-guard.ts",
+    "scripts/test-acp-regressions.ts"
   ]
 }

@@ -1,5 +1,5 @@
 import type { Readable, Writable } from "node:stream";
-import { isRecord } from "../utils/util.js";
+import { isRecord } from "../utils/util.ts";
 
 export type JsonRpcId = number | string;
 
@@ -130,6 +130,7 @@ export type AcpSessionLoadParams = {
   sessionId: string;
   cwd: string;
   mcpServers: AcpMcpServer[];
+  _meta?: Record<string, unknown>;
 };
 
 export type AcpSessionLoadResult = {

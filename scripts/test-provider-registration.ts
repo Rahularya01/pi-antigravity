@@ -8,6 +8,7 @@ import register from "../src/index.js";
 type RegisteredConfig = {
   apiKey?: string;
   oauth?: { isSubscription?: boolean };
+  models?: Array<{ id: string; sideTurnCache?: string }>;
 };
 
 let registered: { id: string; config: RegisteredConfig } | undefined;
@@ -64,6 +65,13 @@ assert.equal(
   registered?.config.oauth?.isSubscription,
   true,
   "Antigravity OAuth is marked subscription-backed so Pi shows the (sub) marker",
+);
+const registeredModels = registered?.config.models ?? [];
+assert.ok(registeredModels.length > 0, "Antigravity registers a model catalog");
+assert.deepEqual(
+  registeredModels.filter((model) => model.sideTurnCache !== "never"),
+  [],
+  "Every model declares sideTurnCache: never so hosts keep forked side turns off the shared ACP session",
 );
 assert.deepEqual(
   commands.sort(),

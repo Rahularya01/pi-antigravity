@@ -7,7 +7,12 @@ export {
   parseAgyModelsOutput,
   runAgyLogin,
   type AcpDiscoveredModels,
-} from "./catalog.js";
+} from "./catalog.ts";
+export {
+  estimatePiContextTokens,
+  exceedsContextGuardLimit,
+  getContextGuardLimitTokens,
+} from "./context-guard.ts";
 export {
   ACP_NATIVE_EQUIVALENT_PI_TOOLS,
   PiMcpToolBridge,
@@ -16,13 +21,13 @@ export {
   type IncomingPiToolCall,
   type McpToolCallResult,
   type PiToolCallHandler,
-} from "./mcp-bridge.js";
+} from "./mcp-bridge.ts";
 export {
   AcpClient,
   type AcpClientOptions,
   type AcpPermissionHandler,
   type AcpSessionUpdateHandler,
-} from "./process.js";
+} from "./process.ts";
 export {
   AcpRpcConnection,
   AcpRpcError,
@@ -54,17 +59,31 @@ export {
   type JsonRpcNotification,
   type JsonRpcRequest,
   type JsonRpcResponse,
-} from "./protocol.js";
-export { buildPriorContextHandoff, streamAntigravityAcp } from "./provider.js";
+} from "./protocol.ts";
+export {
+  buildHeadlessNativeToolRecoveryPrompt,
+  buildPriorContextHandoff,
+  extractPiTools,
+  resolveBridgedPiToolForNativeCall,
+  streamAntigravityAcp,
+} from "./provider.ts";
+export {
+  buildPiRulesSystemPromptAppend,
+  computeRulesSignature,
+  resolveForwardPiRulesMode,
+  type ForwardPiRulesMode,
+} from "./rules.ts";
 export {
   AcpSessionManager,
   convertPiMcpServersToAcp,
+  isAgySpillFileRead,
   isInternalPiMcpToolCall,
   type AcpAvailableCommand,
   type AcpSessionSnapshot,
   type ActiveAcpTurnController,
   type ActiveAcpTurnSink,
-} from "./session.js";
+  type HeadlessDeniedNativeTool,
+} from "./session.ts";
 export {
   IMAGE_ASPECT_RATIOS,
   agySettingsPath,
@@ -84,7 +103,7 @@ export {
   type ImageAspectRatio,
   type ParsedImageArgs,
   type ParsedSearchArgs,
-} from "./tasks.js";
+} from "./tasks.ts";
 export {
   ACP_AUTH_SENTINEL,
   ACP_MODES,
@@ -100,8 +119,8 @@ export {
   resolveAntigravityTransport,
   type AcpMode,
   type AntigravityTransport,
-} from "./transport.js";
-export { AcpUiBridge } from "./ui.js";
+} from "./transport.ts";
+export { AcpUiBridge } from "./ui.ts";
 export {
   executeSafeWebFetch,
   htmlToMarkdown,
@@ -110,4 +129,4 @@ export {
   validatePublicFetchUrl,
   type ParsedFetchArgs,
   type SafeWebFetchResult,
-} from "./web-fetch.js";
+} from "./web-fetch.ts";
