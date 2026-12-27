@@ -72,6 +72,66 @@ process.stdin.on("data", (chunk) => {
       const promptText = (msg.params.prompt || []).map((b) => b.text || "[img]").join("\\n");
       const sessionId = msg.params.sessionId;
 
+      const update = (u) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } });
+      const say = (text) => {
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+        update({ sessionUpdate: "usage_update", used: 10, size: 1000 });
+      };
+      const end = () => {
+        activeCancel = null;
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      };
+      const cancelWith = () => {
+        activeCancel = () => {
+          send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled" } });
+        };
+      };
+
+      // A background command stays "in_progress" after the message that announces it.
+      if (promptText.includes("BACKGROUND_COMMAND")) {
+        cancelWith();
+        update({ sessionUpdate: "tool_call", toolCallId: "bg-1", name: "run_command", status: "in_progress" });
+        say("Started, waiting.");
+        setTimeout(() => {
+          update({ sessionUpdate: "tool_call_update", toolCallId: "bg-1", status: "completed" });
+          say(" Command done.");
+          end();
+        }, 900);
+        continue;
+      }
+      // A subagent launch is "completed" at once; only the finished message shows that agy is waiting.
+      if (promptText.includes("BACKGROUND_SUBAGENT")) {
+        cancelWith();
+        update({ sessionUpdate: "tool_call", toolCallId: "sa-1", name: "invoke_subagent", status: "in_progress" });
+        update({ sessionUpdate: "tool_call_update", toolCallId: "sa-1", status: "completed" });
+        say("Launched, waiting.");
+        setTimeout(() => {
+          say(" Subagent done.");
+          end();
+        }, 500);
+        continue;
+      }
+      // A finished message, a finished tool call, and then nothing: a stall, not a wait.
+      if (promptText.includes("STALL_AFTER_TOOL")) {
+        cancelWith();
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Checking." } });
+        update({ sessionUpdate: "tool_call", toolCallId: "t-1", name: "run_command", status: "in_progress" });
+        update({ sessionUpdate: "tool_call_update", toolCallId: "t-1", status: "completed" });
+        update({ sessionUpdate: "usage_update", used: 10, size: 1000 });
+        continue;
+      }
+      // A command that never ends.
+      if (promptText.includes("STALL_OPEN_CALL")) {
+        cancelWith();
+        update({ sessionUpdate: "tool_call", toolCallId: "hang-1", name: "run_command", status: "in_progress" });
+        continue;
+      }
+      // agy waits for something that never comes back.
+      if (promptText.includes("STALL_AFTER_MESSAGE")) {
+        cancelWith();
+        say("Launched, waiting.");
+        continue;
+      }
       if (promptText.includes("TRIGGER_ABORT")) {
         send({
           jsonrpc: "2.0",
@@ -451,6 +511,35 @@ try {
   assert.equal(bridgeManager.getSnapshot().piToolsBridged, 1);
 } finally {
   await bridgeManager.shutdown();
+}
+
+// `agy` keeps a prompt open and silent while its own commands and subagents run. That is no stall.
+{
+  process.env.ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS = "200";
+  const outcome = async (content: string) => {
+    const waiting = new AcpSessionManager({
+      clientOptions: { binary: process.execPath, args: ["-e", MOCK_ACP_SERVER] },
+    });
+    try {
+      const context: Context = { messages: [{ role: "user", content, timestamp: 1 }] };
+      const res = await streamAntigravityAcp(mockModel, context, undefined, waiting).result();
+      return (
+        res.errorMessage ?? res.content.map((b) => (b.type === "text" ? b.text : "")).join("")
+      );
+    } finally {
+      await waiting.shutdown();
+    }
+  };
+  try {
+    assert.equal(await outcome("BACKGROUND_COMMAND"), "Started, waiting. Command done.");
+    assert.equal(await outcome("BACKGROUND_SUBAGENT"), "Launched, waiting. Subagent done.");
+    // Nothing to wait for: a stall after one period. Every wait has an end.
+    assert.match(await outcome("STALL_AFTER_TOOL"), /no activity for 200ms/);
+    assert.match(await outcome("STALL_AFTER_MESSAGE"), /no activity for 1200ms/);
+    assert.match(await outcome("STALL_OPEN_CALL"), /no activity for 4800ms/);
+  } finally {
+    delete process.env.ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS;
+  }
 }
 
 console.log("acp stream, ui bridge & Pi MCP tool loop tests: passed");
