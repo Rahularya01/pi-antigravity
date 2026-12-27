@@ -82,7 +82,6 @@ export class AcpUiBridge {
   private ctx?: ExtensionContext;
   private readonly tools = new Map<string, TrackedTool>();
   private planEntries: TrackedPlanEntry[] = [];
-  private executedToolSummaries: string[] = [];
 
   setContext(ctx: ExtensionContext | undefined): void {
     this.ctx = ctx;
@@ -104,7 +103,6 @@ export class AcpUiBridge {
   beginTurn(): void {
     this.tools.clear();
     this.planEntries = [];
-    this.executedToolSummaries = [];
     this.setWorkingMessage(THINKING_MESSAGE);
   }
 
@@ -127,12 +125,6 @@ export class AcpUiBridge {
       status,
       location,
     });
-    if (!existing) {
-      this.executedToolSummaries.push(location ? `${title} (${location})` : title);
-      if (this.executedToolSummaries.length > 20) {
-        this.executedToolSummaries.shift();
-      }
-    }
     this.renderWidget();
   }
 
@@ -149,11 +141,6 @@ export class AcpUiBridge {
       status: entry.status || "pending",
     }));
     this.renderWidget();
-  }
-
-  getExecutedToolsSummary(): string | undefined {
-    if (this.executedToolSummaries.length === 0) return undefined;
-    return this.executedToolSummaries.join(", ");
   }
 
   clearTurn(): void {
