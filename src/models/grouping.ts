@@ -60,7 +60,7 @@ const PI_LEVELS = [
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
-export function isSelectableRuntimeModelId(id: string, info?: ModelInfoRaw): boolean {
+function isSelectableRuntimeModelId(id: string, info?: ModelInfoRaw): boolean {
   if (!/^[a-z0-9][a-z0-9_.-]*$/i.test(id) || /^MODEL_/i.test(id)) return false;
   if (/^(chat_|tab_)/i.test(id)) return false;
   if (/image/i.test(id) || /image/i.test(modelDisplayName(info) ?? "")) return false;
@@ -77,7 +77,7 @@ export function resolvedCatalog(
   return current;
 }
 
-export function extractRecommendedModelIds(agentModelSorts: unknown): Set<string> | undefined {
+function extractRecommendedModelIds(agentModelSorts: unknown): Set<string> | undefined {
   if (!Array.isArray(agentModelSorts) || agentModelSorts.length === 0) return undefined;
   const ids = new Set<string>();
   for (const sort of agentModelSorts) {
@@ -93,7 +93,7 @@ export function extractRecommendedModelIds(agentModelSorts: unknown): Set<string
   return ids.size > 0 ? ids : undefined;
 }
 
-export function isExtraAllowedModelId(runtimeId: string): boolean {
+function isExtraAllowedModelId(runtimeId: string): boolean {
   return /(?:^|-)(?:neon|hydrogen|oxygen)(?:-|$)/i.test(runtimeId);
 }
 
@@ -439,7 +439,7 @@ function titleCase(value: string): string {
   return value.replace(/\b([a-z])/g, (char) => char.toUpperCase());
 }
 
-export function humanizePublicId(id: string): string {
+function humanizePublicId(id: string): string {
   const tokens = id.split("-");
   const words: string[] = [];
   for (let i = 0; i < tokens.length; i++) {

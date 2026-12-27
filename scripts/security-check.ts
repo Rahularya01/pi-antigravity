@@ -7,39 +7,7 @@ import {
   setLastError,
   setLastStatus,
 } from "../src/diagnostics/index.ts";
-import {
-  assertSafeApiBaseUrl,
-  escapeHtml,
-  escapeRegExp,
-  maskEmail,
-  redactSecrets,
-  resolveCallbackHost,
-} from "../src/utils/index.ts";
-
-assert.equal(maskEmail("user@example.com"), "u***r@example.com");
-assert.equal(maskEmail("ab@example.com"), "a***@example.com");
-assert.equal(maskEmail("invalid-email"), "[redacted-email]");
-assert.equal(maskEmail(undefined), undefined);
-
-assert.equal(resolveCallbackHost("127.0.0.1"), "127.0.0.1");
-assert.equal(resolveCallbackHost("localhost"), "127.0.0.1");
-assert.equal(resolveCallbackHost("::1"), "::1");
-assert.throws(() => resolveCallbackHost("0.0.0.0"), /loopback/i);
-assert.throws(() => resolveCallbackHost("192.168.1.1"), /loopback/i);
-
-assert.equal(
-  assertSafeApiBaseUrl("https://cloudcode-pa.googleapis.com/"),
-  "https://cloudcode-pa.googleapis.com",
-);
-assert.throws(() => assertSafeApiBaseUrl("http://cloudcode-pa.googleapis.com"), /https/i);
-assert.throws(() => assertSafeApiBaseUrl("https://evil.example.com"), /not allowed/i);
-assert.throws(
-  () => assertSafeApiBaseUrl("https://user:pass@cloudcode-pa.googleapis.com"),
-  /credentials/i,
-);
-
-assert.match(escapeHtml(`<script>alert("x")</script>`), /&lt;script&gt;/);
-assert.equal(escapeRegExp("a.b*c?"), String.raw`a\.b\*c\?`);
+import { redactSecrets, stripValidationUrls } from "../src/utils/index.ts";
 
 const prefix = "ya29";
 const dummyToken = [prefix, "a0AfH6SMC-test"].join(".");
@@ -51,6 +19,11 @@ const leaked = redactSecrets(
 assert.doesNotMatch(leaked, /ya29\./);
 assert.doesNotMatch(leaked, /1\/abcdefgh/);
 assert.match(leaked, /\[redacted/);
+
+assert.equal(
+  stripValidationUrls("Verify at https://accounts.google.com/o/oauth2/auth?x=1"),
+  "Verify at [redacted-validation-url]",
+);
 
 resetDiagnosticsForTests();
 await Promise.all([

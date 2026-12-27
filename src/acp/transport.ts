@@ -78,10 +78,6 @@ export function resolveAgyBinary(): string | undefined {
   return undefined;
 }
 
-export function isAgyAvailable(): boolean {
-  return resolveAgyBinary() !== undefined;
-}
-
 /**
  * `pi-antigravity` strictly uses the official `agy acp` transport and never
  * falls back to direct third-party OAuth or Cloud Code Assist HTTP endpoints.

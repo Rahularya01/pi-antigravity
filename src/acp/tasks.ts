@@ -1,5 +1,5 @@
 import { copyFile, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { redactSecrets } from "../utils/security.ts";
@@ -650,16 +650,4 @@ export async function setAgyCreditsEnabled(
   }
   existing.useG1Credits = enabled;
   await writeFile(settingsPath, `${JSON.stringify(existing, null, 2)}\n`, { mode: 0o600 });
-}
-
-export function setAgyCreditsEnabledSync(enabled: boolean, settingsPath = agySettingsPath()): void {
-  let existing: Record<string, unknown> = {};
-  if (existsSync(settingsPath)) {
-    const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as unknown;
-    if (isRecord(parsed)) existing = { ...parsed };
-  } else {
-    mkdirSync(dirname(settingsPath), { recursive: true, mode: 0o700 });
-  }
-  existing.useG1Credits = enabled;
-  writeFileSync(settingsPath, `${JSON.stringify(existing, null, 2)}\n`, { mode: 0o600 });
 }
