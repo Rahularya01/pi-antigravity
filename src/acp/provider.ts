@@ -47,6 +47,10 @@ const MAX_HANDOFF_CHARS = 48_000;
 const MAX_HANDOFF_MSG_CHARS = 24_000;
 const DEFAULT_ACP_IDLE_TIMEOUT_MS = 300_000;
 const MIN_ACP_IDLE_TIMEOUT_MS = 10;
+/** Idle timeouts allowed in a row after a finished message, e.g. while an `agy` subagent is thinking. */
+const MAX_QUIET_PERIODS_AFTER_MESSAGE = 6;
+/** Idle timeouts allowed in a row while an `agy` tool call is open, e.g. a long background command. */
+const MAX_QUIET_PERIODS_WITH_OPEN_CALL = 24;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const MAX_HEADLESS_NATIVE_TOOL_RECOVERIES = 2;
 
@@ -72,6 +76,55 @@ const NATIVE_KIND_TO_PI_TOOL_CANDIDATES: Record<string, readonly string[]> = {
   execute: ["bash", "powershell"],
   search: ["grep", "find"],
 };
+
+/**
+ * Record what `agy` is still busy with: its own tool calls that have not ended, and whether its last
+ * step was a complete message (`usage_update` closes a step).
+ */
+function trackTurnProgress(
+  turn: ActiveAcpTurnController,
+  update: AcpSessionUpdate,
+  bridgeServerName: string,
+): void {
+  switch (update.sessionUpdate) {
+    case "agent_message_chunk":
+      turn.stepHasText = true;
+      turn.messageFinished = false;
+      break;
+    case "usage_update":
+      if (turn.stepHasText) turn.messageFinished = true;
+      turn.stepHasText = false;
+      break;
+    case "agent_thought_chunk":
+      turn.stepHasText = false;
+      turn.messageFinished = false;
+      break;
+    case "tool_call":
+    case "tool_call_update": {
+      const call = update as { toolCallId?: string; status?: string };
+      if (typeof call.toolCallId !== "string") break;
+      // Subagent calls are prefixed "<subagent>:"; they do not wake the main agent.
+      if (!call.toolCallId.includes(":")) {
+        turn.messageFinished = false;
+        turn.stepHasText = false;
+      }
+      if (call.status && call.status !== "pending" && call.status !== "in_progress") {
+        turn.openToolCalls.delete(call.toolCallId);
+      } else if (
+        update.sessionUpdate === "tool_call" &&
+        !isInternalPiMcpToolCall(
+          update as Parameters<typeof isInternalPiMcpToolCall>[0],
+          bridgeServerName,
+        )
+      ) {
+        turn.openToolCalls.add(call.toolCallId);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
 
 function getAcpIdleTimeoutMs(): number {
   const raw = antigravityEnv("ACP_IDLE_TIMEOUT_MS");
@@ -498,6 +551,7 @@ export function streamAntigravityAcp(
     let watchdogTarget: ActiveAcpTurnController | undefined;
     let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
     let watchdogPauseDepth = 0;
+    let quietPeriods = 0;
 
     const clearWatchdogTimer = () => {
       if (watchdogTimer) {
@@ -523,8 +577,22 @@ export function streamAntigravityAcp(
         watchdogTimer = undefined;
         if (streamFinished || !watchdogTarget || watchdogPauseDepth > 0) return;
         const target = watchdogTarget;
+        // `agy` keeps the prompt open while its own background commands, timers or subagents run, and
+        // cancelling it kills them. Silence is only a stall when `agy` has nothing left to wait for.
+        quietPeriods += 1;
+        const allowedPeriods =
+          target.openToolCalls.size > 0
+            ? MAX_QUIET_PERIODS_WITH_OPEN_CALL
+            : target.messageFinished
+              ? MAX_QUIET_PERIODS_AFTER_MESSAGE
+              : 1;
+        if (quietPeriods < allowedPeriods) {
+          scheduleIdleWatchdog();
+          return;
+        }
         watchdogTarget = undefined;
-        const reason = `Antigravity ACP stalled: no activity for ${idleTimeoutMs}ms`;
+        const silentMs = idleTimeoutMs * quietPeriods;
+        const reason = `Antigravity ACP stalled: no activity for ${silentMs}ms`;
         try {
           if (manager.getActiveTurn() === target) {
             manager.cancelActiveTurn(reason);
@@ -550,6 +618,7 @@ export function streamAntigravityAcp(
       }
     };
     const touchIdleWatchdog = () => {
+      quietPeriods = 0;
       if (watchdogTarget && watchdogPauseDepth === 0) scheduleIdleWatchdog();
     };
 
@@ -1017,11 +1086,16 @@ export function streamAntigravityAcp(
       const controller: ActiveAcpTurnController = {
         sessionId,
         suspendedCalls,
+        openToolCalls: new Set(),
+        messageFinished: false,
         toolRounds: 0,
         lastContextUsed: undefined,
         cancel: (reason?: string) => {
           cancelled = true;
           stopIdleWatchdog();
+          // Whatever was still open will not be waited for any more.
+          controller.openToolCalls.clear();
+          controller.messageFinished = false;
           wakeCancelDelay?.();
           const err = new Error(reason || "Antigravity ACP request aborted");
           for (const [id, pending] of suspendedCalls) {
@@ -1069,6 +1143,7 @@ export function streamAntigravityAcp(
         if (notification.sessionId !== sessionId) return;
         currentSink?.onActivity?.();
         const update: AcpSessionUpdate = notification.update;
+        trackTurnProgress(controller, update, manager.mcpBridge.name);
         switch (update.sessionUpdate) {
           case "agent_thought_chunk": {
             const text =
@@ -1120,6 +1195,7 @@ export function streamAntigravityAcp(
               isAgySpillFileRead(mergedToolObj)
             ) {
               hiddenToolCallIds.add(toolCallId);
+              controller.openToolCalls.delete(toolCallId);
               seenToolCalls.delete(toolCallId);
               manager.ui.removeToolCall(toolCallId);
               break;
@@ -1249,6 +1325,10 @@ export function streamAntigravityAcp(
       // same `sessionId` (preserving prompt cache) instead of silently emitting an empty stop.
       const runPromptAttempt = (blocks: AcpPromptBlock[]): Promise<void> => {
         textEmittedInPrompt = false;
+        // A recovery prompt starts fresh: a denied call may never have reported its end.
+        controller.openToolCalls.clear();
+        controller.messageFinished = false;
+        controller.stepHasText = false;
         currentSink?.onActivity?.();
         return runPromptWithCancelRetry(blocks)
           .then((result) => {

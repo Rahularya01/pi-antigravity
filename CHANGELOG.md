@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Stall watchdog and `agy` background work:** Do not cancel a healthy turn while `agy` waits silently for its own background commands, timers or subagents. The idle timeout is now 24 times longer while an `agy` tool call is open (2 hours by default), and 6 times longer after a finished message (30 minutes).
+
 ## [0.18.0] - 2026-12-27
 
 ### Added

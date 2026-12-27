@@ -55,6 +55,11 @@ export type HeadlessDeniedNativeTool = {
 export type ActiveAcpTurnController = {
   sessionId: string;
   suspendedCalls: Map<string, IncomingPiToolCall>;
+  /** `agy`'s own tool calls that have not ended, including background commands and timers. */
+  openToolCalls: Set<string>;
+  /** The last step was a complete message, but `agy` has not ended the prompt. */
+  messageFinished: boolean;
+  stepHasText?: boolean;
   toolRounds: number;
   lastContextUsed?: number;
   settledPromise?: Promise<void>;
