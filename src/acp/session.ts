@@ -1,14 +1,14 @@
 import type { Tool } from "@earendil-works/pi-ai";
 import type { RegisteredMcpServer } from "@earendil-works/pi-coding-agent";
-import { getAntigravityRequestModelId } from "../models/models.js";
-import { isRecord } from "../utils/util.js";
+import { getAntigravityRequestModelId } from "../models/models.ts";
+import { isRecord } from "../utils/util.ts";
 import {
   PiMcpToolBridge,
   buildPiToolsSystemPromptAppend,
   filterPiToolsForAcpBridge,
   type IncomingPiToolCall,
-} from "./mcp-bridge.js";
-import { AcpClient, type AcpClientOptions, type AcpSessionUpdateHandler } from "./process.js";
+} from "./mcp-bridge.ts";
+import { AcpClient, type AcpClientOptions, type AcpSessionUpdateHandler } from "./process.ts";
 import type {
   AcpConfigOption,
   AcpMcpServer,
@@ -16,9 +16,10 @@ import type {
   AcpRequestPermissionParams,
   AcpRequestPermissionResult,
   AcpSessionUpdateNotification,
-} from "./protocol.js";
-import { isAcpAutoApproveEnabled, resolveAcpInitialMode, type AcpMode } from "./transport.js";
-import { AcpUiBridge } from "./ui.js";
+} from "./protocol.ts";
+import { computeRulesSignature } from "./rules.ts";
+import { isAcpAutoApproveEnabled, resolveAcpInitialMode, type AcpMode } from "./transport.ts";
+import { AcpUiBridge } from "./ui.ts";
 
 export type AcpAvailableCommand = {
   name: string;
@@ -41,6 +42,12 @@ export type AcpSessionSnapshot = {
   piToolsBridged: number;
 };
 
+export type HeadlessDeniedNativeTool = {
+  name: string;
+  kind?: string;
+  title?: string;
+};
+
 /**
  * In-flight ACP `session/prompt` turn that may span multiple Pi `streamSimple`
  * invocations as `agy acp` calls Pi tools via the local `pi` MCP bridge.
@@ -48,9 +55,15 @@ export type AcpSessionSnapshot = {
 export type ActiveAcpTurnController = {
   sessionId: string;
   suspendedCalls: Map<string, IncomingPiToolCall>;
+  toolRounds: number;
+  lastContextUsed?: number;
+  settledPromise?: Promise<void>;
   cancel: (reason?: string) => void;
   attachSink: (sink: ActiveAcpTurnSink) => void;
   detachSink: () => void;
+  recordHeadlessDeniedNativeTool?: (tool: HeadlessDeniedNativeTool) => void;
+  pauseWatchdog?: () => void;
+  resumeWatchdog?: () => void;
 };
 
 export type ActiveAcpTurnSink = {
@@ -68,7 +81,21 @@ export type ActiveAcpTurnSink = {
       totalTokens?: number;
     };
   }) => void;
-  onPromptError: (error: Error, aborted: boolean) => void;
+  onPromptError: (
+    error: Error,
+    aborted: boolean,
+    usage?: {
+      inputTokens?: number;
+      outputTokens?: number;
+      cachedReadTokens?: number;
+      cachedWriteTokens?: number;
+      thoughtTokens?: number;
+      totalTokens?: number;
+    },
+  ) => void;
+  onActivity?: () => void;
+  onPauseWatchdog?: () => void;
+  onResumeWatchdog?: () => void;
 };
 
 /**
@@ -149,54 +176,58 @@ function pickAllowPermission(params: AcpRequestPermissionParams): AcpRequestPerm
     : { outcome: { outcome: "cancelled" } };
 }
 
-/**
- * Check if an ACP tool call is an internal Pi MCP bridge step:
- * 1) `call_mcp_tool` targeting our local `pi` MCP server (Pi itself handles permissions), or
- * 2) `read_file` reading `agy`'s generated schema JSON under `.../mcp/pi/...`.
- */
+type AcpToolCall = NonNullable<AcpRequestPermissionParams["toolCall"]>;
+
+function getToolCallInput(toolCall: AcpToolCall): Record<string, unknown> | undefined {
+  if (isRecord(toolCall.args)) return toolCall.args;
+  if (isRecord(toolCall.rawInput)) return toolCall.rawInput;
+  return undefined;
+}
+
+function getToolCallFilePath(toolCall: AcpToolCall): string | undefined {
+  const input = getToolCallInput(toolCall);
+  if (typeof input?.Path === "string") return input.Path;
+  if (typeof input?.path === "string") return input.path;
+  const path = toolCall.locations?.[0]?.path;
+  return typeof path === "string" ? path : undefined;
+}
+
+/** Internal bridge steps that can bypass ACP approval; Pi handles its own tool permissions. */
 export function isInternalPiMcpToolCall(
-  toolCall:
-    | {
-        name?: string;
-        title?: string;
-        args?: unknown;
-        rawInput?: unknown;
-        locations?: Array<{ path?: string }>;
-      }
-    | undefined,
+  toolCall: AcpToolCall | undefined,
   bridgeServerName: string,
 ): boolean {
   if (!toolCall) return false;
-  const name = (toolCall.name || "").toLowerCase();
-  const input = isRecord(toolCall.args)
-    ? toolCall.args
-    : isRecord(toolCall.rawInput)
-      ? toolCall.rawInput
-      : undefined;
-
+  const name = toolCall.name?.toLowerCase();
   if (name === "call_mcp_tool") {
-    const serverName =
-      typeof input?.ServerName === "string"
-        ? input.ServerName
-        : typeof input?.serverName === "string"
-          ? input.serverName
-          : undefined;
-    if (serverName === bridgeServerName) return true;
+    const input = getToolCallInput(toolCall);
+    const serverName = typeof input?.ServerName === "string" ? input.ServerName : input?.serverName;
+    return serverName === bridgeServerName;
   }
+  if (name !== "read_file") return false;
 
-  if (name === "read_file") {
-    const filePath =
-      typeof input?.Path === "string"
-        ? input.Path
-        : typeof input?.path === "string"
-          ? input.path
-          : toolCall.locations?.[0]?.path;
-    if (filePath && new RegExp(`[/\\\\]mcp[/\\\\]${bridgeServerName}[/\\\\]`, "i").test(filePath)) {
-      return true;
-    }
-  }
+  const path = getToolCallFilePath(toolCall);
+  if (!path) return false;
+  const segments = path.split(/[/\\]+/);
+  return (
+    !segments.includes("..") &&
+    segments.some(
+      (segment, i) =>
+        segment === "mcp" && segments[i + 1] === bridgeServerName && !!segments[i + 2],
+    )
+  );
+}
 
-  return false;
+/** Hide agy's offloaded tool output reads in the widget, without bypassing approval. */
+export function isAgySpillFileRead(toolCall: AcpToolCall | undefined): boolean {
+  if (!toolCall) return false;
+  const name = toolCall.name?.toLowerCase();
+  const isReadTool =
+    name === "read_file" ||
+    (!name && (toolCall.kind?.toLowerCase() === "read" || /^file\s/i.test(toolCall.title || "")));
+  if (!isReadTool) return false;
+  const path = getToolCallFilePath(toolCall);
+  return !!path && /(?:^|[/\\])brain[/\\][^/\\]+[/\\]\.system_generated[/\\]steps[/\\]/i.test(path);
 }
 
 /**
@@ -210,9 +241,11 @@ export class AcpSessionManager {
   private readonly clientOptions: AcpClientOptions;
   private readonly enablePiToolsBridge: boolean;
   private client?: AcpClient;
+  private shutdownGeneration = 0;
   private sessionId?: string;
   private sessionCwd?: string;
   private bridgedToolsSignature = "";
+  private forwardedRulesSignature = "";
   private mode: AcpMode;
   private autoApprove: boolean;
   private availableModels: AcpModelInfo[] = [];
@@ -222,12 +255,16 @@ export class AcpSessionManager {
   private currentThoughtLevel?: string;
   private tierName?: string;
   private syncedUserTurns = 0;
+  private syncedFirstMessageKey: string | undefined;
+  private lastKnownContextUsed: number | undefined;
+  private pendingCancellation: Promise<void> | undefined;
   private activeTurnAbortSignal?: AbortSignal;
   private activeTurn?: ActiveAcpTurnController;
   private unsubscribeUpdates?: () => void;
   private readonly externalUpdateListeners = new Set<AcpSessionUpdateHandler>();
   private getMcpServersFn?: () => readonly RegisteredMcpServer[];
-  private onSessionIdChanged?: (sessionId: string, cwd: string) => void;
+  private onSessionIdChanged?: (sessionId: string, cwd: string, firstMessageKey?: string) => void;
+  private onSessionReset?: () => void;
 
   constructor(options?: {
     clientOptions?: AcpClientOptions;
@@ -247,8 +284,14 @@ export class AcpSessionManager {
     this.getMcpServersFn = fn;
   }
 
-  setSessionPersistenceCallback(cb: (sessionId: string, cwd: string) => void): void {
+  setSessionPersistenceCallback(
+    cb: (sessionId: string, cwd: string, firstMessageKey?: string) => void,
+  ): void {
     this.onSessionIdChanged = cb;
+  }
+
+  setSessionResetCallback(cb: () => void): void {
+    this.onSessionReset = cb;
   }
 
   setActiveTurnSignal(signal: AbortSignal | undefined): void {
@@ -265,11 +308,45 @@ export class AcpSessionManager {
 
   cancelActiveTurn(reason?: string): void {
     const turn = this.activeTurn;
-    this.activeTurn = undefined;
     if (turn) {
+      if (turn.settledPromise) {
+        const p: Promise<void> = turn.settledPromise
+          .catch(() => {})
+          .finally(() => {
+            if (this.pendingCancellation === p) {
+              this.pendingCancellation = undefined;
+            }
+          });
+        this.pendingCancellation = p;
+      }
+      // The provider installs the bridge handler together with the active turn, so the
+      // handler present here belongs to `turn`. Clear it before releasing ownership:
+      // the turn's own cleanup is ownership-guarded and skips it once activeTurn is unset.
+      this.mcpBridge.setToolCallHandler(undefined);
+      this.activeTurn = undefined;
       turn.cancel(reason);
     }
     this.mcpBridge.rejectAllPending(new Error(reason || "Antigravity ACP turn cancelled"));
+  }
+
+  async waitForCancellation(timeoutMs = 4_000): Promise<void> {
+    const pending = this.pendingCancellation;
+    if (!pending) return;
+    await Promise.race([
+      pending,
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  }
+
+  get lastContextUsed(): number | undefined {
+    return this.lastKnownContextUsed;
+  }
+
+  setLastContextUsed(used: number | undefined): void {
+    this.lastKnownContextUsed = used;
   }
 
   get isAutoApprove(): boolean {
@@ -289,8 +366,17 @@ export class AcpSessionManager {
     return this.syncedUserTurns;
   }
 
-  markTurnSynced(userTurnCount: number): void {
+  get syncedFirstMessage(): string | undefined {
+    return this.syncedFirstMessageKey;
+  }
+
+  markFirstMessageSent(firstMessageKey: string | undefined): void {
+    this.syncedFirstMessageKey = firstMessageKey;
+  }
+
+  markTurnSynced(userTurnCount: number, firstMessageKey?: string): void {
     this.syncedUserTurns = userTurnCount;
+    this.syncedFirstMessageKey = firstMessageKey;
   }
 
   getSnapshot(): AcpSessionSnapshot {
@@ -321,9 +407,18 @@ export class AcpSessionManager {
   async ensureSession(options: {
     cwd?: string;
     resumeSessionId?: string;
+    firstMessageKey?: string;
     piTools?: readonly Tool[];
+    rulesAppend?: string;
     signal?: AbortSignal;
+    reset?: boolean;
   }): Promise<{ client: AcpClient; sessionId: string; isFresh: boolean }> {
+    const expectedGen = this.shutdownGeneration;
+    if (options.reset) {
+      await this.resetSession();
+      this.assertShutdownGeneration(expectedGen);
+    }
+
     const cwd = options.cwd || this.ui.context?.cwd || process.cwd();
     const piTools = this.enablePiToolsBridge
       ? filterPiToolsForAcpBridge(options.piTools ?? [])
@@ -332,20 +427,27 @@ export class AcpSessionManager {
       .map((t) => t.name)
       .sort()
       .join(",");
+    const rulesSignature = computeRulesSignature(options.rulesAppend);
 
     if (piTools.length > 0) {
       this.mcpBridge.setTools(piTools);
       await this.mcpBridge.start();
+      if (this.shutdownGeneration !== expectedGen && !this.client) {
+        await this.mcpBridge.stop();
+      }
+      this.assertShutdownGeneration(expectedGen);
     }
 
-    const client = await this.ensureClient(cwd, options.signal);
+    const client = await this.ensureClient(cwd, expectedGen, options.signal);
+    this.assertShutdownGeneration(expectedGen);
 
     // If a session was opened before Pi tools were available and tools are now present,
-    // start a fresh session so `agy acp` discovers the `pi` MCP server.
+    // or if forwarded rules changed (e.g. isolated subagent vs main session), start fresh.
     if (
       this.sessionId &&
       this.sessionCwd === cwd &&
-      (this.bridgedToolsSignature === toolsSignature || piTools.length === 0)
+      (this.bridgedToolsSignature === toolsSignature || piTools.length === 0) &&
+      this.forwardedRulesSignature === rulesSignature
     ) {
       if (!options.resumeSessionId || options.resumeSessionId === this.sessionId) {
         return { client, sessionId: this.sessionId, isFresh: false };
@@ -360,46 +462,62 @@ export class AcpSessionManager {
       }
     }
 
+    const toolsAppend = buildPiToolsSystemPromptAppend(piTools);
+    const systemAppend = [toolsAppend, options.rulesAppend].filter(Boolean).join("\n\n");
+    const metaPayload = systemAppend
+      ? { _meta: { antigravity: { systemPrompt: { append: systemAppend } } } }
+      : {};
+
     // Try resuming an existing persisted ACP session when requested.
     if (options.resumeSessionId) {
       try {
         const loaded = await client.loadSession(
-          { sessionId: options.resumeSessionId, cwd, mcpServers },
+          { sessionId: options.resumeSessionId, cwd, mcpServers, ...metaPayload },
           options.signal,
         );
+        this.assertShutdownGeneration(expectedGen);
         this.sessionId = loaded.sessionId || options.resumeSessionId;
         this.sessionCwd = cwd;
         this.bridgedToolsSignature = toolsSignature;
-        this.ingestSessionMeta(loaded.models?.availableModels, loaded.configOptions, loaded._meta);
+        this.forwardedRulesSignature = rulesSignature;
+        this.ingestSessionMeta(loaded.models, loaded.configOptions, loaded._meta);
         if (loaded.modes?.currentModeId) {
           this.absorbServerMode(loaded.modes.currentModeId);
         }
         await this.applyModeToSession(client, this.sessionId, this.mode, options.signal);
+        this.assertShutdownGeneration(expectedGen);
         this.updateStatusBadge();
         return { client, sessionId: this.sessionId, isFresh: false };
       } catch {
+        this.assertShutdownGeneration(expectedGen);
         // Fall through and create a fresh session.
       }
     }
 
-    const systemAppend = buildPiToolsSystemPromptAppend(piTools);
-    const created = await client.newSession(
-      {
-        cwd,
-        mcpServers,
-        ...(systemAppend
-          ? { _meta: { antigravity: { systemPrompt: { append: systemAppend } } } }
-          : {}),
-      },
-      options.signal,
-    );
+    const created = await client
+      .newSession(
+        {
+          cwd,
+          mcpServers,
+          ...metaPayload,
+        },
+        options.signal,
+      )
+      .catch((error: unknown) => {
+        this.assertShutdownGeneration(expectedGen);
+        throw error;
+      });
+    this.assertShutdownGeneration(expectedGen);
     this.sessionId = created.sessionId;
     this.sessionCwd = cwd;
     this.bridgedToolsSignature = toolsSignature;
+    this.forwardedRulesSignature = rulesSignature;
     this.syncedUserTurns = 0;
-    this.ingestSessionMeta(created.models?.availableModels, created.configOptions, created._meta);
+    this.syncedFirstMessageKey = undefined;
+    this.ingestSessionMeta(created.models, created.configOptions, created._meta);
     await this.applyModeToSession(client, this.sessionId, this.mode, options.signal);
-    this.onSessionIdChanged?.(this.sessionId, cwd);
+    this.assertShutdownGeneration(expectedGen);
+    this.onSessionIdChanged?.(this.sessionId, cwd, options.firstMessageKey);
     this.updateStatusBadge();
     return { client, sessionId: this.sessionId, isFresh: true };
   }
@@ -503,13 +621,18 @@ export class AcpSessionManager {
 
   async resetSession(): Promise<void> {
     this.cancelActiveTurn("Antigravity ACP session reset");
+    await this.waitForCancellation(2_000);
     const oldSessionId = this.sessionId;
     this.sessionId = undefined;
     this.sessionCwd = undefined;
     this.bridgedToolsSignature = "";
+    this.forwardedRulesSignature = "";
     this.syncedUserTurns = 0;
+    this.syncedFirstMessageKey = undefined;
+    this.lastKnownContextUsed = undefined;
     this.currentModelId = undefined;
     this.currentThoughtLevel = undefined;
+    this.onSessionReset?.();
     if (oldSessionId && this.client?.isAlive) {
       await this.client.closeSession(oldSessionId);
     }
@@ -517,6 +640,7 @@ export class AcpSessionManager {
   }
 
   async shutdown(): Promise<void> {
+    this.shutdownGeneration++;
     this.cancelActiveTurn("Antigravity ACP shutdown");
     this.ui.clearTurn();
     this.ui.setStatus(undefined);
@@ -524,29 +648,55 @@ export class AcpSessionManager {
     this.sessionId = undefined;
     this.sessionCwd = undefined;
     this.bridgedToolsSignature = "";
+    this.forwardedRulesSignature = "";
     this.syncedUserTurns = 0;
+    this.syncedFirstMessageKey = undefined;
+    this.lastKnownContextUsed = undefined;
     this.currentModelId = undefined;
     this.currentThoughtLevel = undefined;
     this.unsubscribeUpdates?.();
     this.unsubscribeUpdates = undefined;
     const client = this.client;
     this.client = undefined;
-    if (client) {
-      if (oldSessionId && client.isAlive) {
-        await client.closeSession(oldSessionId);
+    try {
+      if (client) {
+        if (oldSessionId && client.isAlive) {
+          await client.closeSession(oldSessionId);
+        }
+        if ((await client.stop()) === "unconfirmed") {
+          const message = "Antigravity ACP child process did not confirm exit after SIGKILL";
+          const context = this.ui.context;
+          if (context?.hasUI) {
+            context.ui.notify(message, "warning");
+          } else {
+            console.error(message);
+          }
+        }
       }
-      await client.stop();
+    } finally {
+      await this.mcpBridge.stop();
     }
-    await this.mcpBridge.stop();
   }
 
-  private async ensureClient(cwd: string, signal?: AbortSignal): Promise<AcpClient> {
+  private assertShutdownGeneration(expectedGen: number): void {
+    if (this.shutdownGeneration !== expectedGen) {
+      throw new Error("Antigravity ACP request aborted: shutdown");
+    }
+  }
+
+  private async ensureClient(
+    cwd: string,
+    expectedGen: number,
+    signal?: AbortSignal,
+  ): Promise<AcpClient> {
+    this.assertShutdownGeneration(expectedGen);
     if (this.client?.isAlive) {
       return this.client;
     }
     this.unsubscribeUpdates?.();
     this.sessionId = undefined;
     this.syncedUserTurns = 0;
+    this.syncedFirstMessageKey = undefined;
 
     const client = this.clientFactory({
       ...this.clientOptions,
@@ -557,6 +707,7 @@ export class AcpSessionManager {
           this.cancelActiveTurn("Antigravity ACP process exited");
           this.sessionId = undefined;
           this.syncedUserTurns = 0;
+          this.syncedFirstMessageKey = undefined;
           this.updateStatusBadge();
         }
         this.clientOptions.onExit?.(info);
@@ -567,10 +718,35 @@ export class AcpSessionManager {
       if (isInternalPiMcpToolCall(params.toolCall, this.mcpBridge.name)) {
         return pickAllowPermission(params);
       }
-      return this.ui.requestPermission(params, {
-        autoApprove: this.autoApprove,
-        signal: this.activeTurnAbortSignal,
-      });
+      const awaitsInteractiveUi = Boolean(this.ui.context?.hasUI && !this.autoApprove);
+      if (awaitsInteractiveUi) {
+        this.activeTurn?.pauseWatchdog?.();
+      }
+      let decision: AcpRequestPermissionResult;
+      try {
+        decision = await this.ui.requestPermission(params, {
+          autoApprove: this.autoApprove,
+          signal: this.activeTurnAbortSignal,
+        });
+      } finally {
+        if (awaitsInteractiveUi) {
+          this.activeTurn?.resumeWatchdog?.();
+        }
+      }
+      if (
+        !this.ui.context?.hasUI &&
+        !this.autoApprove &&
+        decision.outcome.outcome === "cancelled"
+      ) {
+        const nativeName =
+          params.toolCall?.name || params.toolCall?.title || params.toolCall?.kind || "native_tool";
+        this.activeTurn?.recordHeadlessDeniedNativeTool?.({
+          name: nativeName,
+          kind: params.toolCall?.kind,
+          title: params.toolCall?.title,
+        });
+      }
+      return decision;
     });
 
     this.unsubscribeUpdates = client.onSessionUpdate((notification) => {
@@ -578,7 +754,14 @@ export class AcpSessionManager {
     });
 
     this.client = client;
-    await client.start(signal);
+    try {
+      await client.start(signal);
+    } finally {
+      if (this.shutdownGeneration !== expectedGen) {
+        await client.stop().catch(() => {});
+        this.assertShutdownGeneration(expectedGen);
+      }
+    }
     this.updateStatusBadge();
     return client;
   }
@@ -611,12 +794,15 @@ export class AcpSessionManager {
   }
 
   private ingestSessionMeta(
-    availableModels?: AcpModelInfo[],
+    models?: { availableModels?: AcpModelInfo[]; currentModelId?: string },
     configOptions?: AcpConfigOption[],
     meta?: Record<string, unknown>,
   ): void {
-    if (availableModels && availableModels.length > 0) {
-      this.availableModels = availableModels;
+    if (models?.availableModels && models.availableModels.length > 0) {
+      this.availableModels = models.availableModels;
+    }
+    if (models?.currentModelId && !this.currentModelId) {
+      this.currentModelId = models.currentModelId;
     }
     if (configOptions) {
       this.ingestConfigOptions(configOptions);

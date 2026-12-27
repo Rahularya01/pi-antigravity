@@ -22,8 +22,11 @@ import {
   AcpSessionManager,
   describeAntigravityTransport,
   discoverAcpModels,
+  exceedsContextGuardLimit,
+  getContextGuardLimitTokens,
   executeAcpSearch,
   executeSafeWebFetch,
+  extractPiTools,
   fetchAcpUsage,
   formatAcpModelsList,
   generateAcpImage,
@@ -36,17 +39,19 @@ import {
   setAgyCreditsEnabled,
   shutdownScopedAcpHelper,
   streamAntigravityAcp,
-} from "./acp/index.js";
-import { getLastDiagnostics } from "./diagnostics/index.js";
+} from "./acp/index.ts";
+import { getLastDiagnostics } from "./diagnostics/index.ts";
 import {
+  ANTIGRAVITY_SIDE_TURN_CACHE,
   applyAntigravityCatalog,
   getCurrentAntigravityCatalog,
   PROVIDER_ID,
   PROVIDER_NAME,
   resolvedCatalog,
-} from "./models/index.js";
-import { ANTIGRAVITY_API, type AntigravityStreamOptions } from "./types/types.js";
-import { isRecord, redactSecrets } from "./utils/index.js";
+  stampSideTurnCache,
+} from "./models/index.ts";
+import { ANTIGRAVITY_API, type AntigravityStreamOptions } from "./types/types.ts";
+import { isRecord, redactSecrets } from "./utils/index.ts";
 
 const ACP_SESSION_ENTRY_TYPE = "antigravity-acp-session";
 const ACP_BASE_URL = "https://antigravity.google";
@@ -74,20 +79,41 @@ function emitCommandOutput(
   else console.log(text);
 }
 
-function findPersistedAcpSessionId(ctx: ExtensionContext): string | undefined {
+export type PersistedAcpSession = {
+  sessionId: string;
+  firstMessageKey?: string;
+};
+
+export function inspectPersistedAcpSession(ctx: ExtensionContext | undefined): {
+  persisted?: PersistedAcpSession;
+  compactedSinceLastSession: boolean;
+} {
   const entries =
-    typeof ctx.sessionManager?.getEntries === "function" ? ctx.sessionManager.getEntries() : [];
+    typeof ctx?.sessionManager?.getEntries === "function" ? ctx.sessionManager.getEntries() : [];
+  let sawNewerCompaction = false;
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i] as { type?: string; customType?: string; data?: unknown };
+    // Never resume an older ACP session across a newer Pi compaction or branch summary.
+    if (entry.type === "compaction" || entry.type === "branch_summary") {
+      sawNewerCompaction = true;
+      continue;
+    }
     if (entry.type !== "custom" || entry.customType !== ACP_SESSION_ENTRY_TYPE) continue;
     if (!isRecord(entry.data)) continue;
     const sessionId = typeof entry.data.sessionId === "string" ? entry.data.sessionId : undefined;
     const cwd = typeof entry.data.cwd === "string" ? entry.data.cwd : undefined;
-    if (sessionId && (!cwd || !ctx.cwd || cwd === ctx.cwd)) {
-      return sessionId;
+    if (!sessionId || (cwd && ctx?.cwd && cwd !== ctx.cwd)) continue;
+    if (sawNewerCompaction) {
+      return { persisted: undefined, compactedSinceLastSession: true };
     }
+    const firstMessageKey =
+      typeof entry.data.firstMessageKey === "string" ? entry.data.firstMessageKey : undefined;
+    return {
+      persisted: { sessionId, firstMessageKey },
+      compactedSinceLastSession: false,
+    };
   }
-  return undefined;
+  return { persisted: undefined, compactedSinceLastSession: false };
 }
 
 const ACP_MARKER_CREDENTIALS: OAuthCredentials = {
@@ -136,35 +162,123 @@ function registerCompatApiProvider(streamHandler: StreamHandler): void {
 
 export default function (pi: ExtensionAPI): void {
   const acpManager = new AcpSessionManager();
-  let persistedAcpSessionId: string | undefined;
+  const helperAcpManager = new AcpSessionManager({ enablePiToolsBridge: false });
+  const activeOneShotDisposers = new Set<() => Promise<void>>();
+  let helperBusy = false;
+  let sessionLifecycleActive = false;
+  let inMainTurn = false;
+  let persistedAcpSession: PersistedAcpSession | undefined;
+  let resumeSuppressed = false;
+  let contextCompacting = false;
+  let contextGuardFailures = 0;
 
   if (typeof pi.getMcpServers === "function") {
     acpManager.setMcpServersProvider(() => pi.getMcpServers());
   }
-  if (typeof pi.appendEntry === "function") {
-    acpManager.setSessionPersistenceCallback((sessionId, cwd) => {
-      persistedAcpSessionId = sessionId;
-      try {
-        pi.appendEntry(ACP_SESSION_ENTRY_TYPE, { sessionId, cwd });
-      } catch {
-        // Session persistence is best-effort (e.g. in-memory print mode).
-      }
-    });
-  }
+  acpManager.setSessionPersistenceCallback((sessionId, cwd, firstMessageKey) => {
+    persistedAcpSession = { sessionId, firstMessageKey };
+    if (typeof pi.appendEntry !== "function") return;
+    try {
+      pi.appendEntry(ACP_SESSION_ENTRY_TYPE, { sessionId, cwd, firstMessageKey });
+      resumeSuppressed = false;
+    } catch {
+      // Session persistence is best-effort (e.g. in-memory print mode).
+    }
+  });
+  acpManager.setSessionResetCallback(() => {
+    persistedAcpSession = undefined;
+    resumeSuppressed = true;
+  });
 
-  const streamAcpOnly: StreamHandler = (model, context, options) =>
-    streamAntigravityAcp(model, context, options, acpManager, {
-      resumeSessionId: persistedAcpSessionId,
-      cwd: acpManager.ui.context?.cwd,
+  const isOutOfBandHelperCall = (context: Context): boolean => {
+    if (!sessionLifecycleActive) return false;
+    if (!inMainTurn) return true;
+    const activeTools = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : undefined;
+    const sessionHasTools = Array.isArray(activeTools) && activeTools.length > 0;
+    const callHasTools = extractPiTools(context).length > 0;
+    if (sessionHasTools && !callHasTools) return true;
+    const activeTurn = acpManager.getActiveTurn();
+    if (activeTurn) {
+      const messages = context.messages ?? [];
+      const matchesSuspended =
+        activeTurn.suspendedCalls.size > 0 &&
+        messages.some(
+          (m) => m.role === "toolResult" && activeTurn.suspendedCalls.has(m.toolCallId),
+        );
+      if (!matchesSuspended && !callHasTools) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const streamAcpOnly: StreamHandler = (model, context, options) => {
+    if (isOutOfBandHelperCall(context)) {
+      const cwd = acpManager.ui.context?.cwd;
+      const helperOptions: AntigravityStreamOptions = options?.reasoning
+        ? options
+        : { ...options, reasoning: "low" };
+      if (!helperBusy) {
+        helperBusy = true;
+        const s = streamAntigravityAcp(model, context, helperOptions, helperAcpManager, {
+          forceFreshSession: true,
+          cwd,
+        });
+        void s
+          .result()
+          .catch(() => {})
+          .finally(() => {
+            helperBusy = false;
+          });
+        return s;
+      }
+      const oneShot = new AcpSessionManager({ enablePiToolsBridge: false });
+      let closing: Promise<void> | undefined;
+      const disposeOneShot = (): Promise<void> =>
+        (closing ??= oneShot
+          .shutdown()
+          .catch(() => {})
+          .finally(() => {
+            activeOneShotDisposers.delete(disposeOneShot);
+          }));
+      activeOneShotDisposers.add(disposeOneShot);
+      const s = streamAntigravityAcp(model, context, helperOptions, oneShot, { cwd });
+      void s
+        .result()
+        .catch(() => {})
+        .finally(() => {
+          void disposeOneShot();
+        });
+      return s;
+    }
+
+    const liveCtx = acpManager.ui.context;
+    const hasLiveEntries = typeof liveCtx?.sessionManager?.getEntries === "function";
+    const inspected =
+      !resumeSuppressed && hasLiveEntries
+        ? inspectPersistedAcpSession(liveCtx)
+        : { persisted: persistedAcpSession, compactedSinceLastSession: false };
+    if (!resumeSuppressed && hasLiveEntries) {
+      persistedAcpSession = inspected.persisted;
+    }
+    return streamAntigravityAcp(model, context, options, acpManager, {
+      resumeSessionId: inspected.persisted?.sessionId,
+      resumeFirstMessageKey: inspected.persisted?.firstMessageKey,
+      compactedSinceLastSession: inspected.compactedSinceLastSession,
+      cwd: liveCtx?.cwd,
     });
+  };
 
   registerCompatApiProvider(streamAcpOnly);
 
   // Refresh the catalog from `agy models` on session start so newly enabled models
   // are available in both interactive and headless print modes.
   pi.on("session_start", async (_event, ctx) => {
+    sessionLifecycleActive = true;
+    inMainTurn = false;
     acpManager.ui.setContext(ctx);
-    persistedAcpSessionId = findPersistedAcpSessionId(ctx);
+    resumeSuppressed = false;
+    persistedAcpSession = inspectPersistedAcpSession(ctx).persisted;
     if (process.env.PI_OFFLINE !== undefined) return;
     if (typeof ctx.modelRegistry?.refresh !== "function") return;
     try {
@@ -177,7 +291,54 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.on("before_agent_start", (_event, ctx) => {
+    sessionLifecycleActive = true;
     acpManager.ui.setContext(ctx);
+  });
+
+  pi.on("turn_start", () => {
+    inMainTurn = true;
+  });
+
+  pi.on("turn_end", () => {
+    inMainTurn = false;
+  });
+
+  pi.on("agent_end", () => {
+    inMainTurn = false;
+  });
+
+  pi.on("agent_settled", (_event, ctx) => {
+    if (contextCompacting || contextGuardFailures >= 2) return;
+    const model = ctx.model;
+    if (!model || model.provider !== PROVIDER_ID) return;
+    const limitTokens = getContextGuardLimitTokens(model);
+    if (limitTokens <= 0) return;
+    const sessionManager = ctx.sessionManager;
+    const entries =
+      typeof sessionManager.buildContextEntries === "function"
+        ? sessionManager.buildContextEntries()
+        : typeof sessionManager.getBranch === "function"
+          ? sessionManager.getBranch()
+          : [];
+    if (!exceedsContextGuardLimit(entries, limitTokens)) return;
+    contextCompacting = true;
+    ctx.compact({
+      customInstructions: "Keep current work state, open tasks, blockers and next actions concise.",
+      onComplete: () => {
+        contextCompacting = false;
+        contextGuardFailures = 0;
+      },
+      onError: (error) => {
+        contextCompacting = false;
+        contextGuardFailures += 1;
+        if (contextGuardFailures < 2 && ctx.hasUI) {
+          ctx.ui.notify(
+            `Antigravity context guard compaction failed: ${redactSecrets(error.message)}`,
+            "warning",
+          );
+        }
+      },
+    });
   });
 
   pi.on("model_select", async (event, ctx) => {
@@ -209,24 +370,40 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.on("session_before_switch", async () => {
-    persistedAcpSessionId = undefined;
+    persistedAcpSession = undefined;
+    resumeSuppressed = true;
     await acpManager.resetSession();
   });
 
   pi.on("session_before_fork", async () => {
-    persistedAcpSessionId = undefined;
+    persistedAcpSession = undefined;
+    resumeSuppressed = true;
     await acpManager.resetSession();
   });
 
   pi.on("session_tree", async () => {
-    persistedAcpSessionId = undefined;
+    persistedAcpSession = undefined;
+    resumeSuppressed = true;
+    await acpManager.resetSession();
+  });
+
+  pi.on("session_compact", async () => {
+    persistedAcpSession = undefined;
+    resumeSuppressed = true;
     await acpManager.resetSession();
   });
 
   pi.on("session_shutdown", async () => {
-    persistedAcpSessionId = undefined;
-    await acpManager.shutdown();
-    await shutdownScopedAcpHelper();
+    sessionLifecycleActive = false;
+    inMainTurn = false;
+    persistedAcpSession = undefined;
+    resumeSuppressed = true;
+    await Promise.allSettled([
+      acpManager.shutdown(),
+      helperAcpManager.shutdown(),
+      shutdownScopedAcpHelper(),
+      ...Array.from(activeOneShotDisposers, (dispose) => dispose()),
+    ]);
   });
 
   const initialCatalog = getCurrentAntigravityCatalog();
@@ -234,23 +411,25 @@ export default function (pi: ExtensionAPI): void {
   const refreshModelsHandler = async (context: RefreshModelsContext) => {
     if (!context.allowNetwork || context.signal?.aborted) {
       if (context.stored?.models?.length) {
-        return [...context.stored.models] as unknown as ReturnType<
-          typeof getCurrentAntigravityCatalog
-        >["models"];
+        return context.stored.models.map((model) => ({
+          ...model,
+          sideTurnCache: ANTIGRAVITY_SIDE_TURN_CACHE,
+        }));
       }
-      return [...getCurrentAntigravityCatalog().models];
+      return stampSideTurnCache(getCurrentAntigravityCatalog().models);
     }
     const discovered = await discoverAcpModels({
       cwd: acpManager.ui.context?.cwd,
       signal: context.signal,
     });
     const next = resolvedCatalog(discovered.catalog, getCurrentAntigravityCatalog());
+    const nextModels = stampSideTurnCache(next.models);
     if (discovered.catalog.models.length > 0) {
-      applyAntigravityCatalog(next);
+      applyAntigravityCatalog({ ...next, models: nextModels });
       if (typeof context.publish === "function") {
         await context.publish({
           persist: {
-            models: next.models.map((m) => ({
+            models: nextModels.map((m) => ({
               ...m,
               type: "chat" as const,
               api: ANTIGRAVITY_API,
@@ -262,7 +441,7 @@ export default function (pi: ExtensionAPI): void {
         });
       }
     }
-    return [...next.models];
+    return nextModels;
   };
 
   const providerConfig = {
@@ -270,7 +449,7 @@ export default function (pi: ExtensionAPI): void {
     baseUrl: ACP_BASE_URL,
     api: ANTIGRAVITY_API,
     apiKey: ACP_AUTH_SENTINEL,
-    models: [...initialCatalog.models],
+    models: stampSideTurnCache(initialCatalog.models),
     refreshModels: refreshModelsHandler,
     oauth: {
       name: PROVIDER_NAME,
@@ -341,7 +520,8 @@ export default function (pi: ExtensionAPI): void {
         }
 
         if (sub === "reset") {
-          persistedAcpSessionId = undefined;
+          persistedAcpSession = undefined;
+          resumeSuppressed = true;
           await acpManager.resetSession();
           emitCommandOutput(
             ctx,
@@ -363,7 +543,7 @@ export default function (pi: ExtensionAPI): void {
           if (!snap.alive) {
             await acpManager.ensureSession({
               cwd: ctx.cwd,
-              resumeSessionId: persistedAcpSessionId,
+              resumeSessionId: persistedAcpSession?.sessionId,
             });
             snap = acpManager.getSnapshot();
           }
@@ -413,7 +593,7 @@ export default function (pi: ExtensionAPI): void {
           `serverAlive=${snap.alive}`,
           `agentVersion=${snap.agentVersion || "not-started"}`,
           `tier=${snap.tierName || "unknown"}`,
-          `sessionId=${snap.sessionId || persistedAcpSessionId || "none"}`,
+          `sessionId=${snap.sessionId || persistedAcpSession?.sessionId || "none"}`,
           `mode=${snap.mode}`,
           `autoApprove=${snap.autoApprove ? "enabled" : "disabled"}`,
           `piToolsBridged=${snap.piToolsBridged}`,
@@ -638,7 +818,7 @@ export default function (pi: ExtensionAPI): void {
         `runtimeCli=${acpSnap.binaryPath || "agy"}`,
         `acpServerAlive=${acpSnap.alive}`,
         `acpAgentVersion=${acpSnap.agentVersion || "not-started"}`,
-        `acpSessionId=${acpSnap.sessionId || persistedAcpSessionId || "none"}`,
+        `acpSessionId=${acpSnap.sessionId || persistedAcpSession?.sessionId || "none"}`,
         `acpMode=${acpSnap.mode}`,
         `acpAutoApprove=${acpSnap.autoApprove ? "enabled" : "disabled"}`,
         `piToolsBridged=${acpSnap.piToolsBridged}`,

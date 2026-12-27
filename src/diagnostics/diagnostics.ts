@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { redactSecrets, stripValidationUrls } from "../utils/security.js";
-import { cleanText } from "../utils/text.js";
+import { redactSecrets, stripValidationUrls } from "../utils/security.ts";
+import { cleanText } from "../utils/text.ts";
 
 export type DiagnosticsSnapshot = {
   status?: number;

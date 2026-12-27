@@ -12,6 +12,8 @@ export default tseslint.config(
       "!scripts/test-acp-stream.ts",
       "!scripts/test-acp-features.ts",
       "!scripts/test-provider-registration.ts",
+      "!scripts/test-context-guard.ts",
+      "!scripts/test-acp-regressions.ts",
       "dist/**",
       "eslint.config.js",
     ],

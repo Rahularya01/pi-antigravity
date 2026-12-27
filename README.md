@@ -8,7 +8,7 @@
 
 **pi-antigravity** is a [Pi Coding Agent](https://pi.dev) provider for Google Antigravity that talks **strictly through the official Antigravity CLI (`agy acp`)** over the Agent Client Protocol (ACP) — while keeping Pi's native experience intact.
 
-- **Account-safe (strictly ACP-only):** Never uses third-party OAuth clients, never spoofs Antigravity wire headers, and never sends direct requests to `cloudcode-pa` endpoints. All authentication, model access, and quota handling go exclusively through your installed official `agy` CLI.
+- **Official CLI transport (strictly ACP-only):** Never uses third-party OAuth clients, never spoofs Antigravity wire headers, and never sends direct requests to `cloudcode-pa` endpoints. All authentication, model access, and quota handling go exclusively through your installed official `agy` CLI. Note: Google's Antigravity terms/FAQ still restrict third-party coding harnesses with consumer logins — see [#154](https://github.com/Rahularya01/pi-antigravity/issues/154); if strict compliance is required, use `agy` directly or a Google AI Studio / Vertex AI API key.
 - **Works like native Pi:** Bridges Pi's active tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `read_url_content`, and custom Pi extensions) to `agy acp` over a local bearer-authenticated loopback MCP server so **Pi itself executes and renders every coding tool** with Pi's diffs, hooks, and permissions.
 - **Live thinking & session continuity:** Syncs Pi's thinking level (`Shift+Tab`) to `agy acp` `thought_level`, streams `agent_thought_chunk` into Pi's collapsible thinking blocks, forwards Pi's registered MCP servers, persists discovered models across restarts, and resumes ACP sessions via `session/load`.
 - **Quota-friendly:** Reuses the persistent ACP session for prompt caching, lets `agy acp` use its built-in `search_web` and `image-generator` directly during Antigravity chats (zero nested session overhead), and reuses a warm idle-reaped helper session for slash commands and non-Antigravity tool calls.
@@ -108,7 +108,10 @@ All environment variables start with `ANTIGRAVITY_` (the legacy `NOAGY_` prefix 
 | `ANTIGRAVITY_ACP_AUTO_APPROVE` | Set to `1` to automatically approve native ACP permission requests (useful for headless / `pi -p` runs). Also honors `ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS=1`. |
 | `ANTIGRAVITY_ACP_SANDBOX` | Set to `1` to pass `--sandbox` when launching `agy acp`. |
 | `ANTIGRAVITY_ACP_ADD_DIRS` | Path-delimiter-separated extra workspace directories passed via `--add-dir` to `agy acp`. |
+| `ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS` | Maximum silence in ms while awaiting an ACP prompt update before cancelling the stalled turn and returning an error (default `300000`; set `0` to disable). Paused while Pi executes bridged tool calls or awaits interactive permission prompts. |
+| `ANTIGRAVITY_FORWARD_PI_RULES` | Opt-in forwarding of Pi instructions to `_meta.antigravity.systemPrompt.append`: `1`/`global` forwards `~/.pi/agent/AGENTS.md` (or `$PI_CODING_AGENT_DIR/AGENTS.md`) only when present in Pi's `context.systemPrompt` (keeping isolated subagents scoped), and `system`/`all` forwards Pi's `context.systemPrompt` minus project `AGENTS.md`/`GEMINI.md` files auto-discovered by `agy`. |
 | `ANTIGRAVITY_WEB_FETCH_MAX_CHARS` | Character budget for `read_url_content` / `/antigravity.fetch` before spilling to a temp file (default `60000`). |
+| `ANTIGRAVITY_CONTEXT_GUARD_TOKENS` | Token threshold for compacting Pi's Antigravity transcript after a settled run (default: 80% of the active model's context window; set `0` to disable). Needed because ACP session usage tracks `agy`'s conversation, not the growing Pi transcript. |
 | `ANTIGRAVITY_NO_EXTRA_TOOLS` | Set to `1` to disable registering `google_search`, `generate_image`, and `read_url_content` tools (slash commands stay available). |
 | `ANTIGRAVITY_NO_SEARCH_TOOL` | Set to `1` to disable only `google_search`. |
 | `ANTIGRAVITY_NO_FETCH_TOOL` | Set to `1` to disable only `read_url_content`. |
@@ -128,6 +131,7 @@ Starting in **0.17.0**, `pi-antigravity` is strictly ACP-only:
 - **`Official agy CLI not found on PATH`:** Install the official Antigravity CLI (`agy`) and ensure it is on your `PATH`, or set `ANTIGRAVITY_ACP_BIN=/path/to/agy`.
 - **Not signed in / auth error:** Run `agy login` in your terminal or `/antigravity.acp login` in Pi.
 - **Model missing or outdated:** Run `/antigravity.refresh` (or `/antigravity.models` to inspect what `agy models` advertises).
+- **Video input:** ACP `session/prompt` currently supports `text` and `image` blocks only (matching Pi core's message content types; tracked in [#164](https://github.com/Rahularya01/pi-antigravity/issues/164)).
 - **Check diagnostics:** Run `/antigravity.doctor` or `/antigravity.acp` for sanitized runtime details.
 
 ## Development

@@ -2,10 +2,10 @@ import { copyFile, mkdir, readFile, realpath, stat, writeFile } from "node:fs/pr
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { redactSecrets } from "../utils/security.js";
-import { isRecord, sanitizeText } from "../utils/util.js";
-import { AcpClient, type AcpClientOptions } from "./process.js";
-import type { AcpRequestPermissionParams, AcpRequestPermissionResult } from "./protocol.js";
+import { redactSecrets } from "../utils/security.ts";
+import { isRecord, sanitizeText } from "../utils/util.ts";
+import { AcpClient, type AcpClientOptions } from "./process.ts";
+import type { AcpRequestPermissionParams, AcpRequestPermissionResult } from "./protocol.ts";
 
 export const IMAGE_ASPECT_RATIOS = [
   "1:1",
