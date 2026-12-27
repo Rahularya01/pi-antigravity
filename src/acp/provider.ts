@@ -1093,7 +1093,7 @@ export function streamAntigravityAcp(
         cancel: (reason?: string) => {
           cancelled = true;
           stopIdleWatchdog();
-          // The attached stream keeps its watchdog, in case `agy` does not answer the cancel either.
+          // Whatever was still open will not be waited for any more.
           controller.openToolCalls.clear();
           controller.messageFinished = false;
           wakeCancelDelay?.();

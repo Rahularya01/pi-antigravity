@@ -105,6 +105,9 @@ process.stdin.on("data", (chunk) => {
         update({ sessionUpdate: "tool_call", toolCallId: "sa-1", name: "invoke_subagent", status: "in_progress" });
         update({ sessionUpdate: "tool_call_update", toolCallId: "sa-1", status: "completed" });
         say("Launched, waiting.");
+        // The subagent's own calls do not mean that the main agent is active again.
+        update({ sessionUpdate: "tool_call", toolCallId: "sub-1:c-1", name: "view_file", status: "in_progress" });
+        update({ sessionUpdate: "tool_call_update", toolCallId: "sub-1:c-1", status: "completed" });
         setTimeout(() => {
           say(" Subagent done.");
           end();
