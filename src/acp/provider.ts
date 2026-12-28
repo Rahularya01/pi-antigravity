@@ -33,7 +33,7 @@ import {
   type McpToolCallResult,
 } from "./mcp-bridge.ts";
 import type { AcpPromptBlock, AcpPromptUsage, AcpSessionUpdate } from "./protocol.ts";
-import { buildPiRulesSystemPromptAppend } from "./rules.ts";
+import { buildPiRulesSystemPromptAppend, resolveForwardPiRulesMode } from "./rules.ts";
 import {
   isAgySpillFileRead,
   isInternalPiMcpToolCall,
@@ -186,6 +186,18 @@ export function extractPiTools(context: Context): Tool[] {
     }
   }
   return Array.isArray(context.tools) ? context.tools : [];
+}
+
+function extractPiSystemPrompt(context: Context): string | undefined {
+  // Older Pi hosts pass the prompt directly and may not export transcript helpers.
+  // A system message can clear the last section, so an empty replay is authoritative.
+  if (
+    typeof piAi.getCurrentSystemPrompt === "function" &&
+    context.messages.some((m) => m.role === "system")
+  ) {
+    return piAi.getCurrentSystemPrompt(context.messages);
+  }
+  return context.systemPrompt;
 }
 
 function firstMessageFingerprint(messages: readonly Message[]): string | undefined {
@@ -925,8 +937,10 @@ export function streamAntigravityAcp(
 
       const piTools = extractPiTools(context);
       const effectiveCwd = extra?.cwd ?? manager.ui.context?.cwd;
+      const mode = resolveForwardPiRulesMode();
       const rulesAppend = buildPiRulesSystemPromptAppend({
-        systemPrompt: context.systemPrompt,
+        mode,
+        systemPrompt: mode === "off" ? undefined : extractPiSystemPrompt(context),
         cwd: effectiveCwd,
       });
       const ensured = await manager.ensureSession({
