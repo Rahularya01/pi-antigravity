@@ -860,4 +860,89 @@ process.stdin.on("data", (c) => {
   }
 }
 
-console.log("acp regressions (#179-#185, #188, #191, #192): passed");
+// --- #197: Inspect the actual session/new payload, not just the rules builder ---
+{
+  const rulesServer = `
+let append;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method, params } = JSON.parse(line);
+  let result = {};
+  if (method === "initialize") result = { protocolVersion: 1 };
+  if (method === "session/new") {
+    append = params._meta?.antigravity?.systemPrompt?.append;
+    result = { sessionId: "rules-197", configOptions: [] };
+  }
+  if (method === "session/prompt") {
+    const content = { type: "text", text: append || "(no append)" };
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content } } });
+    result = { stopReason: "end_turn" };
+  }
+  if (id !== undefined) send({ jsonrpc: "2.0", id, result });
+});
+`;
+  const dir = mkdtempSync(join(tmpdir(), "pi-agy-197-"));
+  const previousMode = process.env.ANTIGRAVITY_FORWARD_PI_RULES;
+  const previousDir = process.env.PI_CODING_AGENT_DIR;
+  const mgr = new AcpSessionManager({
+    clientOptions: { binary: process.execPath, args: ["-e", rulesServer] },
+  });
+  const user: UserMessage = { role: "user", content: "Run task", timestamp: 1 };
+  const transcript = (preamble: string): Context => ({
+    messages: [
+      { role: "system", content: "", sections: { preamble }, toolsAdded: piTools, timestamp: 0 },
+      user,
+    ],
+  });
+  const captureAppend = async (mode: string, context: Context) => {
+    process.env.ANTIGRAVITY_FORWARD_PI_RULES = mode;
+    const reply = await streamAntigravityAcp(pricedModel, context, undefined, mgr, {
+      cwd: dir,
+      forceFreshSession: true,
+    }).result();
+    assert.equal(reply.stopReason, "stop", reply.errorMessage);
+    return reply.content.find((b) => b.type === "text")?.text ?? "";
+  };
+  try {
+    const agentDir = mkdtempSync(join(dir, "agent-"));
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const globalRule = "PI_GLOBAL_MARKER_197";
+    const role = "PI_ROLE_MARKER_197";
+    const projectRule = "PI_PROJECT_MARKER_197";
+    writeFileSync(join(agentDir, "AGENTS.md"), globalRule);
+    writeFileSync(join(dir, "AGENTS.md"), projectRule);
+    const main = transcript(`${role}\n\n${globalRule}\n\n${projectRule}`);
+    const system = await captureAppend("system", main);
+    assert.ok(system.includes(role), "session/new must include Pi's role instructions");
+    assert.ok(system.includes(globalRule));
+    assert.ok(!system.includes(projectRule), "project AGENTS.md must not be duplicated");
+    assert.ok(system.includes("- read: { path: string }"));
+    const global = await captureAppend("global", main);
+    assert.ok(global.includes(globalRule));
+    assert.ok(!global.includes(role) && !global.includes(projectRule));
+    const off = await captureAppend("off", main);
+    assert.ok(!off.includes(role) && !off.includes(globalRule));
+    assert.ok(off.includes("- read: { path: string }"));
+    assert.equal(await captureAppend("global", transcript(role)), off);
+    const cleared = transcript(globalRule);
+    cleared.messages.splice(1, 0, {
+      role: "system",
+      content: "",
+      sections: { preamble: null },
+      timestamp: 1,
+    });
+    cleared.systemPrompt = globalRule;
+    assert.equal(await captureAppend("global", cleared), off);
+    const legacy = await captureAppend("system", { systemPrompt: role, messages: [user] });
+    assert.ok(legacy.includes(role));
+  } finally {
+    if (previousMode === undefined) delete process.env.ANTIGRAVITY_FORWARD_PI_RULES;
+    else process.env.ANTIGRAVITY_FORWARD_PI_RULES = previousMode;
+    if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousDir;
+    await mgr.shutdown();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+console.log("acp regressions (#179-#185, #188, #191, #192, #197): passed");

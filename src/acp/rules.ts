@@ -24,8 +24,8 @@ function defaultGlobalAgentsPath(): string {
  * forwarded to `agy acp` via `_meta.antigravity.systemPrompt.append`.
  *
  * - Unset / `0` / `false` / `off`: disabled (default, keeps prompt cache & token budget lean)
- * - `1` / `true` / `on` / `global`: forward global `~/.pi/agent/AGENTS.md` only when present in Pi's `context.systemPrompt`
- * - `system` / `all`: forward Pi's `context.systemPrompt` minus project `AGENTS.md`/`GEMINI.md` files that `agy acp` auto-discovers
+ * - `1` / `true` / `on` / `global`: forward global `~/.pi/agent/AGENTS.md` only when present in Pi's current system prompt
+ * - `system` / `all`: forward Pi's current system prompt minus project `AGENTS.md`/`GEMINI.md` files that `agy acp` auto-discovers
  */
 export function resolveForwardPiRulesMode(): ForwardPiRulesMode {
   const raw = antigravityEnv("FORWARD_PI_RULES")?.trim().toLowerCase();
