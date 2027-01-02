@@ -260,7 +260,17 @@ export class AcpHost {
   }
 }
 
-const sharedHosts = new Map<string, AcpHost>();
+const SHARED_HOSTS_SYMBOL = Symbol.for("pi-antigravity.sharedAcpHosts.v1");
+
+function getSharedHostsMap(): Map<string, AcpHost> {
+  const store = globalThis as Record<PropertyKey, unknown>;
+  let map = store[SHARED_HOSTS_SYMBOL] as Map<string, AcpHost> | undefined;
+  if (!(map instanceof Map)) {
+    map = new Map<string, AcpHost>();
+    store[SHARED_HOSTS_SYMBOL] = map;
+  }
+  return map;
+}
 
 function sharedHostKey(
   cwd: string,
@@ -277,6 +287,7 @@ export function getSharedAcpHost(options: {
   binary?: string;
   dangerouslySkipPermissions?: boolean;
 }): AcpHost {
+  const sharedHosts = getSharedHostsMap();
   const snapshot = snapshotActiveAgyProfile({ profile: options.profile });
   const key = sharedHostKey(
     options.cwd,
@@ -300,6 +311,7 @@ export function getSharedAcpHost(options: {
 }
 
 export async function shutdownAllSharedAcpHosts(): Promise<void> {
+  const sharedHosts = getSharedHostsMap();
   const hosts = [...sharedHosts.values()];
   sharedHosts.clear();
   await Promise.allSettled(hosts.map((host) => host.stop()));

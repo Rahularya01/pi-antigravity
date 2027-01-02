@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.21.1] - 2027-01-02
+
+### Fixed
+
+- **Fast `/new`, `/resume`, and `/fork` session switching (`src/acp/host.ts`, `src/index.ts`):** Persisted the shared `AcpHost` registry on `globalThis` (`Symbol.for("pi-antigravity.sharedAcpHosts.v1")`) so Pi's extension reload (`jiti` with `moduleCache: false`) reuses the existing warm `agy acp` process instead of leaking or cold-restarting it. Updated `session_shutdown` to skip `shutdownAllSharedAcpHosts()` on session-replacement reasons (`new`, `resume`, `fork`) while still tearing down cleanly on `quit` and `reload`.
+- **Throttled redundant `agy` subprocess refreshes on session replacement (`src/index.ts`):** Cached process-wide catalog refresh (5m TTL) and account identity (60s TTL) across `/new`, `/resume`, and `/fork` (invalidated on `/reload` and profile switches) so switching sessions no longer re-spawns `agy models` and `agy status` every time.
+
 ## [0.21.0] - 2027-01-02
 
 ### Added

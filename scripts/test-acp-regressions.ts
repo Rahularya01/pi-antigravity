@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -856,6 +856,105 @@ process.stdin.on("data", (c) => {
     assert.ok(!systemDedup?.includes("PROJECT RULE: Use yarn check."));
     assert.notEqual(computeRulesSignature(included), computeRulesSignature(subagent));
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// --- Session replacement (/new, /resume, /fork) preserves shared AcpHost ---
+{
+  const dir = mkdtempSync(join(tmpdir(), "pi-agy-session-reuse-"));
+  const fakeAgy = join(dir, "fake-agy.mjs");
+  const startsLog = join(dir, "starts.log");
+  writeFileSync(
+    fakeAgy,
+    `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+if (process.argv[2] !== "acp") process.exit(0);
+appendFileSync(${JSON.stringify(startsLog)}, "start\\n");
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } }) + "\\n");
+  } else if (msg.method === "session/resume") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId } }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "reuse-sid-1" } }) + "\\n");
+  }
+});
+`,
+    "utf8",
+  );
+  chmodSync(fakeAgy, 0o755);
+
+  const prevBin = process.env.ANTIGRAVITY_ACP_BIN;
+  const prevOffline = process.env.PI_OFFLINE;
+  const prevWarmup = process.env.ANTIGRAVITY_ACP_WARMUP;
+  process.env.ANTIGRAVITY_ACP_BIN = fakeAgy;
+  delete process.env.PI_OFFLINE;
+  process.env.ANTIGRAVITY_ACP_WARMUP = "always";
+
+  const makeInstance = () => {
+    const handlers = new Map<string, (e: unknown, c: unknown) => Promise<void> | void>();
+    const fakePi = new Proxy(
+      {},
+      {
+        get(_t, prop) {
+          if (prop === "on") return (ev: string, fn: (e: unknown, c: unknown) => Promise<void> | void) => handlers.set(ev, fn);
+          return () => undefined;
+        },
+      },
+    );
+    registerExtension(fakePi as unknown as Parameters<typeof registerExtension>[0]);
+    return handlers;
+  };
+
+  let refreshCount = 0;
+  const extCtx = {
+    cwd: dir,
+    hasUI: true,
+    model: { provider: "antigravity", id: "gemini-4-hydrogen" },
+    sessionManager: { getEntries: () => [], getBranch: () => [] },
+    modelRegistry: {
+      refresh: async () => {
+        refreshCount += 1;
+      },
+    },
+    ui: { notify: () => {}, setWidget: () => {}, setWorkingMessage: () => {}, setStatus: () => {} },
+  };
+
+  const h1 = makeInstance();
+  const h2 = makeInstance();
+  try {
+    await h1.get("session_start")?.({ type: "session_start", reason: "startup" }, extCtx);
+    // Wait for background warm() to spawn fake-agy once
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (existsSync(startsLog)) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(readFileSync(startsLog, "utf8").trim().split("\n").length, 1);
+    assert.equal(refreshCount, 1);
+
+    // /new shutdown should NOT kill the shared host
+    await h1.get("session_shutdown")?.({ type: "session_shutdown", reason: "new" }, extCtx);
+    await h2.get("session_start")?.({ type: "session_start", reason: "new" }, extCtx);
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Shared host was reused (still 1 start) and redundant catalog refresh was skipped
+    assert.equal(readFileSync(startsLog, "utf8").trim().split("\n").length, 1);
+    assert.equal(refreshCount, 1);
+  } finally {
+    // Quit shutdown MUST stop shared hosts cleanly
+    await h2.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, extCtx);
+    if (prevBin === undefined) delete process.env.ANTIGRAVITY_ACP_BIN;
+    else process.env.ANTIGRAVITY_ACP_BIN = prevBin;
+    if (prevOffline === undefined) delete process.env.PI_OFFLINE;
+    else process.env.PI_OFFLINE = prevOffline;
+    if (prevWarmup === undefined) delete process.env.ANTIGRAVITY_ACP_WARMUP;
+    else process.env.ANTIGRAVITY_ACP_WARMUP = prevWarmup;
     rmSync(dir, { recursive: true, force: true });
   }
 }

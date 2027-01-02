@@ -147,6 +147,30 @@ const ACP_MARKER_CREDENTIALS: OAuthCredentials = {
   expires: Number.MAX_SAFE_INTEGER,
 };
 
+const SESSION_CACHE_SYMBOL = Symbol.for("pi-antigravity.sessionCache.v1");
+const CATALOG_REFRESH_TTL_MS = 5 * 60_000;
+const ACCOUNT_IDENTITY_TTL_MS = 60_000;
+
+type SessionProcessCache = {
+  lastCatalogRefreshAt?: number;
+  lastAccountIdentityAt?: number;
+  lastAccountHash?: string;
+};
+
+function getSessionProcessCache(): SessionProcessCache {
+  const store = globalThis as Record<PropertyKey, unknown>;
+  let cache = store[SESSION_CACHE_SYMBOL] as SessionProcessCache | undefined;
+  if (!cache || typeof cache !== "object") {
+    cache = {};
+    store[SESSION_CACHE_SYMBOL] = cache;
+  }
+  return cache;
+}
+
+function isSessionReplacementReason(reason?: string): boolean {
+  return reason === "new" || reason === "resume" || reason === "fork";
+}
+
 async function refreshViaAgy(): Promise<OAuthCredentials> {
   return { ...ACP_MARKER_CREDENTIALS };
 }
@@ -192,10 +216,13 @@ export default function (pi: ExtensionAPI): void {
   let contextGuardFailures = 0;
 
   const refreshAccountIdentity = async (cwd?: string) => {
+    const cache = getSessionProcessCache();
     const status = await getAgyLoginStatus();
     if (!status.signedIn) return;
+    cache.lastAccountIdentityAt = Date.now();
     if (activeAccountHash && status.accountHash && status.accountHash !== activeAccountHash) {
       activeAccountHash = status.accountHash;
+      cache.lastAccountHash = activeAccountHash;
       acpManager.setAccountHash(activeAccountHash);
       persistedAcpSession = undefined;
       pendingForkCandidate = undefined;
@@ -205,6 +232,7 @@ export default function (pi: ExtensionAPI): void {
     }
     if (status.accountHash) {
       activeAccountHash = status.accountHash;
+      cache.lastAccountHash = activeAccountHash;
       acpManager.setAccountHash(activeAccountHash);
     }
   };
@@ -332,7 +360,18 @@ export default function (pi: ExtensionAPI): void {
 
   // Refresh the catalog from `agy models` on session start so newly enabled models
   // are available in both interactive and headless print modes.
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
+    const cache = getSessionProcessCache();
+    const reason = (event as { reason?: string } | undefined)?.reason;
+    const isSessionReplacement = isSessionReplacementReason(reason);
+    if (reason === "reload") {
+      cache.lastCatalogRefreshAt = undefined;
+      cache.lastAccountIdentityAt = undefined;
+    }
+    if (isSessionReplacement && !activeAccountHash && cache.lastAccountHash) {
+      activeAccountHash = cache.lastAccountHash;
+      acpManager.setAccountHash(activeAccountHash);
+    }
     sessionLifecycleActive = true;
     inMainTurn = false;
     acpManager.ui.setContext(ctx);
@@ -340,16 +379,27 @@ export default function (pi: ExtensionAPI): void {
     pendingForkCandidate = undefined;
     persistedAcpSession = inspectPersistedAcpSession(ctx, activeAccountHash).persisted;
     if (process.env.PI_OFFLINE !== undefined) return;
+    const now = Date.now();
     if (ctx.hasUI && ctx.cwd) {
-      void refreshAccountIdentity(ctx.cwd).catch(() => {});
+      if (
+        !isSessionReplacement ||
+        now - (cache.lastAccountIdentityAt ?? 0) > ACCOUNT_IDENTITY_TTL_MS
+      ) {
+        void refreshAccountIdentity(ctx.cwd).catch(() => {});
+      }
       const warmup = resolveAcpWarmupMode();
       if (warmup === "always" || (warmup === "adaptive" && ctx.model?.provider === PROVIDER_ID)) {
         void acpManager.warm(ctx.cwd).catch(() => {});
       }
     }
     if (typeof ctx.modelRegistry?.refresh !== "function") return;
+    if (isSessionReplacement && now - (cache.lastCatalogRefreshAt ?? 0) <= CATALOG_REFRESH_TTL_MS) {
+      return;
+    }
     try {
-      const refresh = ctx.modelRegistry.refresh({ providers: [PROVIDER_ID] });
+      const refresh = ctx.modelRegistry.refresh({ providers: [PROVIDER_ID] }).then(() => {
+        cache.lastCatalogRefreshAt = Date.now();
+      });
       if (ctx.hasUI) void refresh.catch(() => {});
       else await refresh;
     } catch {
@@ -480,18 +530,22 @@ export default function (pi: ExtensionAPI): void {
     await acpManager.resetSession();
   });
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (event) => {
+    const reason = (event as { reason?: string } | undefined)?.reason;
+    const isSessionReplacement = isSessionReplacementReason(reason);
     sessionLifecycleActive = false;
     inMainTurn = false;
     pendingForkCandidate = undefined;
     persistedAcpSession = undefined;
     resumeSuppressed = true;
-    await Promise.allSettled([
+    const tasks: Array<Promise<unknown>> = [
       acpManager.shutdown(),
       ...Array.from(activeHelperDisposers, (dispose) => dispose()),
-      shutdownScopedAcpHelper(),
-      shutdownAllSharedAcpHosts(),
-    ]);
+    ];
+    if (!isSessionReplacement) {
+      tasks.push(shutdownScopedAcpHelper(), shutdownAllSharedAcpHosts());
+    }
+    await Promise.allSettled(tasks);
   });
 
   const initialCatalog = getCurrentAntigravityCatalog();
@@ -533,6 +587,9 @@ export default function (pi: ExtensionAPI): void {
   };
 
   const applySwitchedProfile = async (targetProfile: string, cwd?: string) => {
+    const cache = getSessionProcessCache();
+    cache.lastCatalogRefreshAt = undefined;
+    cache.lastAccountIdentityAt = undefined;
     const snap = setActiveAgyProfile(targetProfile);
     pendingForkCandidate = undefined;
     persistedAcpSession = undefined;
@@ -541,9 +598,12 @@ export default function (pi: ExtensionAPI): void {
     const login = await getAgyLoginStatus({ profileSnapshot: snap });
     if (login.accountHash) {
       activeAccountHash = login.accountHash;
+      cache.lastAccountHash = activeAccountHash;
+      cache.lastAccountIdentityAt = Date.now();
       acpManager.setAccountHash(activeAccountHash);
     } else {
       activeAccountHash = undefined;
+      cache.lastAccountHash = undefined;
       acpManager.setAccountHash(undefined);
     }
     if (
