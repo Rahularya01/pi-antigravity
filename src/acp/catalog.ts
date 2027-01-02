@@ -6,6 +6,11 @@ import type { ModelInfoRaw } from "../types/types.ts";
 import { redactSecrets } from "../utils/security.ts";
 import type { AcpConfigOption, AcpModelInfo } from "./protocol.ts";
 import { AcpClient } from "./process.ts";
+import {
+  computeScopedAccountHash,
+  snapshotActiveAgyProfile,
+  type AgyProfileSnapshot,
+} from "./profiles.ts";
 import { resolveAgyBinary, resolveQuotaWarningPercent } from "./transport.ts";
 
 const CLI_COMMAND_TIMEOUT_MS = 15_000;
@@ -70,7 +75,13 @@ export function buildCatalogFromAcpModels(models: readonly AcpModelInfo[]): Anti
 
 function runAgySubcommand(
   args: string[],
-  options?: { binary?: string; signal?: AbortSignal; timeoutMs?: number },
+  options?: {
+    binary?: string;
+    profile?: string;
+    profileSnapshot?: AgyProfileSnapshot;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  },
 ): Promise<{ stdout: string; stderr: string; code: number | null }> {
   const binary = options?.binary ?? resolveAgyBinary();
   if (!binary) {
@@ -81,6 +92,7 @@ function runAgySubcommand(
     );
   }
   const timeoutMs = options?.timeoutMs ?? CLI_COMMAND_TIMEOUT_MS;
+  const snap = options?.profileSnapshot ?? snapshotActiveAgyProfile({ profile: options?.profile });
 
   return new Promise((resolve, reject) => {
     if (options?.signal?.aborted) {
@@ -89,7 +101,8 @@ function runAgySubcommand(
     }
     const child = spawn(binary, args, {
       stdio: ["ignore", "pipe", "pipe"],
-      env: process.env,
+      cwd: snap.home,
+      env: snap.env,
     });
     let stdout = "";
     let stderr = "";
@@ -158,11 +171,14 @@ function runAgySubcommand(
 export async function discoverAcpModels(options?: {
   binary?: string;
   cwd?: string;
+  profile?: string;
   signal?: AbortSignal;
 }): Promise<AcpDiscoveredModels> {
+  const snap = snapshotActiveAgyProfile({ profile: options?.profile });
   try {
     const res = await runAgySubcommand(["models"], {
       binary: options?.binary,
+      profileSnapshot: snap,
       signal: options?.signal,
     });
     if (res.code === 0) {
@@ -178,7 +194,7 @@ export async function discoverAcpModels(options?: {
     // Fall through to ACP probe.
   }
 
-  const client = new AcpClient({ binary: options?.binary, cwd: options?.cwd });
+  const client = new AcpClient({ binary: options?.binary, cwd: options?.cwd, env: snap.env });
   try {
     const init = await client.start(options?.signal);
     const session = await client.newSession(
@@ -279,10 +295,12 @@ export function formatAgyUsageOutput(
  */
 export async function fetchAcpUsage(options?: {
   binary?: string;
+  profile?: string;
   signal?: AbortSignal;
 }): Promise<string> {
   const res = await runAgySubcommand(["usage"], {
     binary: options?.binary,
+    profile: options?.profile,
     signal: options?.signal,
   });
   if (res.code !== 0) {
@@ -321,12 +339,19 @@ export function formatAcpModelsList(models: readonly AcpModelInfo[]): string {
  */
 export async function runAgyLogin(options?: {
   binary?: string;
+  profile?: string;
   signal?: AbortSignal;
   onProgress?: (message: string) => void;
 }): Promise<void> {
-  options?.onProgress?.("Launching official `agy acp --login` authentication…");
+  const snap = snapshotActiveAgyProfile({ profile: options?.profile });
+  options?.onProgress?.(
+    snap.name === "default"
+      ? "Launching official `agy acp --login` authentication…"
+      : `Launching official \`agy acp --login\` for profile "${snap.name}"…`,
+  );
   const res = await runAgySubcommand(["acp", "--login"], {
     binary: options?.binary,
+    profileSnapshot: snap,
     signal: options?.signal,
     timeoutMs: 5 * 60_000,
   });
@@ -348,29 +373,52 @@ export function parseAgyAccountHash(statusOutput: string): string | undefined {
   return email ? createHash("sha256").update(email.toLowerCase()).digest("hex") : undefined;
 }
 
+export function parseAgyEmail(statusOutput: string): string | undefined {
+  return /[\w.+-]+@[\w.-]+/.exec(statusOutput)?.[0];
+}
+
 export async function getAgyLoginStatus(options?: {
   binary?: string;
+  profile?: string;
+  profileSnapshot?: AgyProfileSnapshot;
   signal?: AbortSignal;
-}): Promise<{ signedIn: boolean; accountHash?: string; error?: string }> {
+}): Promise<{
+  signedIn: boolean;
+  profile: string;
+  accountHash?: string;
+  email?: string;
+  error?: string;
+}> {
+  const snap = options?.profileSnapshot ?? snapshotActiveAgyProfile({ profile: options?.profile });
   try {
     const res = await runAgySubcommand(["login", "--status"], {
       binary: options?.binary,
+      profileSnapshot: snap,
       signal: options?.signal,
       timeoutMs: 10_000,
     });
     if (res.code !== 0) {
       return {
         signedIn: false,
-        error: redactSecrets((res.stderr || res.stdout).trim()) || "Signed out",
+        profile: snap.name,
+        error:
+          redactSecrets((res.stderr || res.stdout).trim()) ||
+          (snap.name === "default"
+            ? "Signed out"
+            : `Profile "${snap.name}" is signed out. Run HOME="${snap.home}" agy login`),
       };
     }
+    const emailHash = parseAgyAccountHash(res.stdout);
     return {
       signedIn: true,
-      accountHash: parseAgyAccountHash(res.stdout),
+      profile: snap.name,
+      accountHash: computeScopedAccountHash(snap.name, emailHash),
+      email: parseAgyEmail(res.stdout),
     };
   } catch (error) {
     return {
       signedIn: false,
+      profile: snap.name,
       error: redactSecrets(error instanceof Error ? error.message : String(error)),
     };
   }
@@ -381,12 +429,19 @@ export async function getAgyLoginStatus(options?: {
  */
 export async function cleanAgyConversation(
   sessionId: string,
-  options?: { binary?: string; signal?: AbortSignal },
+  options?: {
+    binary?: string;
+    profile?: string;
+    profileSnapshot?: AgyProfileSnapshot;
+    signal?: AbortSignal;
+  },
 ): Promise<boolean> {
   if (!SAFE_CONVERSATION_ID_RE.test(sessionId)) return false;
   try {
     const res = await runAgySubcommand(["conversations", "clean", "--yes", sessionId], {
       binary: options?.binary,
+      profile: options?.profile,
+      profileSnapshot: options?.profileSnapshot,
       signal: options?.signal,
       timeoutMs: 15_000,
     });

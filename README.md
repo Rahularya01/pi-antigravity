@@ -72,7 +72,11 @@ Restart Pi (or run `/reload`) after installation. To update later, run `pi updat
 | --- | --- |
 | `/login antigravity` | Run the official `agy acp --login` authentication flow. |
 | `/model antigravity/<model-id>` | Choose an Antigravity model discovered from `agy`. |
-| `/antigravity.acp` | Show ACP server status, host stats, version, tier, session ID, mode, bridged Pi tools count, and last turn timing metrics. |
+| `/antigravity.acp` | Show ACP server status, active profile, host stats, version, tier, session ID, mode, bridged Pi tools count, and last turn timing metrics. |
+| `/antigravity.acp profile` | List and interactively switch between official `agy` CLI profiles (`default` and `~/.agy-profiles/*`, shared with `opencode-antigravity-agent`). |
+| `/antigravity.acp profile use <name>` | Switch the active Antigravity CLI profile (recycles ACP host and refreshes models). |
+| `/antigravity.acp profile add [name]` | Sign into a new isolated Google account under `~/.agy-profiles/` via official `agy login` (Linux). |
+| `/antigravity.acp profile remove <name>` | Log out and delete an isolated profile under `~/.agy-profiles/`. |
 | `/antigravity.acp mode <default\|accept-edits\|auto\|plan>` | Switch the active ACP permission/execution mode. |
 | `/antigravity.acp auto-approve <on\|off>` | Toggle automatic approval of native ACP permission requests. |
 | `/antigravity.acp commands` | List all Antigravity native slash commands & skills (`/plan`, `/boost`, `/browser`, `/teamwork`, `/goal`, etc.). |
@@ -107,6 +111,7 @@ All environment variables start with `ANTIGRAVITY_` (the legacy `NOAGY_` prefix 
 | Variable | Purpose |
 | --- | --- |
 | `ANTIGRAVITY_ACP_BIN` | Explicit path or command name for the official `agy` CLI executable. Defaults to `agy` on `PATH` (or `~/.local/bin/agy`). |
+| `ANTIGRAVITY_ACP_PROFILE` | Override the active Antigravity CLI profile (`default` or a profile name under `~/.agy-profiles/` on Linux; shared with `opencode-antigravity-agent`). |
 | `ANTIGRAVITY_ACP_MODE` | Initial ACP mode: `default` (ask per permissions), `accept-edits`, `auto`, or `plan`. |
 | `ANTIGRAVITY_ACP_AUTO_APPROVE` | Set to `1` to automatically approve native ACP permission requests (useful for headless / `pi -p` runs). Also honors `ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS=1`. |
 | `ANTIGRAVITY_ACP_SANDBOX` | Set to `1` to pass `--sandbox` when launching `agy acp`. |

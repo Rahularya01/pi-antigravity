@@ -20,6 +20,7 @@ import {
 } from "./mcp-bridge.ts";
 import type { AcpTurnMetrics, AcpTurnMetricsSnapshot, AcpTurnSource } from "./metrics.ts";
 import type { AcpClient, AcpClientOptions, AcpSessionUpdateHandler } from "./process.ts";
+import { getActiveAgyProfile } from "./profiles.ts";
 import {
   AcpRpcError,
   type AcpConfigOption,
@@ -55,6 +56,7 @@ export type AcpSessionSnapshot = {
   availableCommands: AcpAvailableCommand[];
   piToolsBridged: number;
   bridgeServerName?: string;
+  profile?: string;
   rebuilds?: number;
   forks?: number;
   debug?: boolean;
@@ -540,6 +542,7 @@ export class AcpSessionManager {
       availableCommands: [...this.availableCommands],
       piToolsBridged: this.mcpBridge.currentTools.length,
       bridgeServerName: this.mcpBridge.name,
+      profile: getActiveAgyProfile(),
       rebuilds: this.rebuilds,
       forks: this.forks,
       debug: this.debugLogging,
@@ -1014,10 +1017,17 @@ export class AcpSessionManager {
     if (this.useSharedHost) {
       const shared = getSharedAcpHost({
         cwd,
+        profile: getActiveAgyProfile(),
         binary: this.clientOptions.binary,
         dangerouslySkipPermissions:
           this.clientOptions.dangerouslySkipPermissions ?? this.autoApprove,
       });
+      if (this.activeHost && this.activeHost !== shared) {
+        this.detachListener();
+        this.backend = undefined;
+        this.sessionId = undefined;
+        this.initialToolsSignature = undefined;
+      }
       this.activeHost = shared;
       return shared;
     }

@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.20.0] - 2027-01-02
+
+### Added
+
+- **Isolated multi-account Antigravity CLI profiles (`src/acp/profiles.ts`):** Added Linux-only `~/.agy-profiles/<name>` profiles that isolate `HOME` for `agy` child processes so each profile keeps separate credentials, settings, conversations, and brain folders (shared with `opencode-antigravity-agent`), with persisted active-profile state (`~/.pi/agent/antigravity-profile.json`), an `ANTIGRAVITY_ACP_PROFILE` override, profile-scoped account hashes and brain/settings paths, and `loginAgyProfile` / `removeAgyProfile` helpers that surface the Google sign-in URL, clean up new profile directories on failure, and run `agy logout` before deletion.
+- **Profile management slash commands:** `/antigravity.acp profile` lists profiles with live sign-in status and offers an interactive switcher when UI is available, `/antigravity.acp profile use <name>` switches the active profile (recycling the shared ACP host, updating account isolation, refreshing models, and warming the new host), `/antigravity.acp profile add [name]` signs into a new isolated Google account, and `/antigravity.acp profile remove <name>` logs out and deletes an isolated profile. Status and `/antigravity.doctor` report the active profile, and `loginViaAgy` routes interactive login through the active isolated profile.
+
+### Changed
+
+- **Profile-aware ACP host, CLI commands, and cleanup:** Shared `AcpHost` instances are keyed by profile and receive the profile's `HOME`; `agy models`, `usage`, `login`, `login --status`, `conversations clean`, and fallback ACP model probes run against the snapped active profile; image generation reads brain outputs from the profile home; and ephemeral/helper conversation cleanup targets the profile that created the session even if the user switches profiles mid-turn.
+
 ## [0.19.0] - 2027-01-02
 
 ### Added

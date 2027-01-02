@@ -20,7 +20,7 @@ import {
 import { isAcpSandboxEnabled, resolveAcpAddDirs, resolveAgyBinary } from "./transport.ts";
 
 const DEFAULT_CLIENT_NAME = "pi-antigravity";
-const DEFAULT_CLIENT_VERSION = "0.19.0";
+const DEFAULT_CLIENT_VERSION = "0.20.0";
 const INITIALIZE_TIMEOUT_MS = 20_000;
 const CONTROL_TIMEOUT_MS = 20_000;
 const STDIN_CLOSE_GRACE_MS = 1_500;

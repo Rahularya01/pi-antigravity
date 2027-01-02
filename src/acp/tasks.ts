@@ -1,12 +1,17 @@
 import { copyFile, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { redactSecrets } from "../utils/security.ts";
 import { isRecord, sanitizeText } from "../utils/util.ts";
 import { cleanAgyConversation } from "./catalog.ts";
 import { getSharedAcpHost, shutdownAllSharedAcpHosts, type AcpHostListener } from "./host.ts";
 import { AcpClient, type AcpClientOptions } from "./process.ts";
+import {
+  agyBrainRootForHome,
+  agySettingsPathForHome,
+  snapshotActiveAgyProfile,
+  type AgyProfileSnapshot,
+} from "./profiles.ts";
 import type {
   AcpConfigOption,
   AcpPromptBlock,
@@ -88,6 +93,8 @@ export type AcpTaskOptions = {
   cleanupConversation?: boolean;
   /** Optional hook executed before the ephemeral session is cleaned up (e.g. to read brain files). */
   beforeCleanup?: (sessionId: string) => Promise<void> | void;
+  profile?: string;
+  profileSnapshot?: AgyProfileSnapshot;
   signal?: AbortSignal;
   binary?: string;
   clientOptions?: AcpClientOptions;
@@ -121,7 +128,9 @@ export async function runScopedAcpTask(options: AcpTaskOptions): Promise<AcpTask
     return runIsolatedAcpTask(options, cwd);
   }
 
-  const host = getSharedAcpHost({ cwd, binary: options.binary });
+  const profileSnap =
+    options.profileSnapshot ?? snapshotActiveAgyProfile({ profile: options.profile });
+  const host = getSharedAcpHost({ cwd, profile: profileSnap.name, binary: options.binary });
   const backend = await host.get(options.signal);
   const client = backend.client;
 
@@ -229,7 +238,10 @@ export async function runScopedAcpTask(options: AcpTaskOptions): Promise<AcpTask
         await client.closeSession(sessionId);
       }
       if (options.cleanupConversation !== false) {
-        await cleanAgyConversation(sessionId, { binary: options.binary }).catch(() => {});
+        await cleanAgyConversation(sessionId, {
+          binary: options.binary,
+          profileSnapshot: profileSnap,
+        }).catch(() => {});
       }
     }
     host.touch();
@@ -632,6 +644,7 @@ export async function generateAcpImage(options: {
   path?: string;
   referenceImages?: string[];
   brainRoot?: string;
+  profile?: string;
   signal?: AbortSignal;
   binary?: string;
   clientOptions?: AcpClientOptions;
@@ -640,9 +653,10 @@ export async function generateAcpImage(options: {
   const promptText = options.prompt.trim();
   if (!promptText) throw new Error("Image prompt is required.");
 
+  const profileSnap = snapshotActiveAgyProfile({ profile: options.profile });
   const targetPath = await resolveSafeOutputPath(options.cwd, options.path);
   const root = await realpath(options.cwd);
-  const brainRoot = options.brainRoot ?? join(homedir(), ".gemini", "antigravity-cli", "brain");
+  const brainRoot = options.brainRoot ?? agyBrainRootForHome(profileSnap.home);
 
   const referenceBlocks: AcpPromptBlock[] = [];
   if (options.referenceImages?.length) {
@@ -723,6 +737,7 @@ export async function generateAcpImage(options: {
         brainFound = findBrainGeneratedImage(brainSessionDir);
       }
     },
+    profileSnapshot: profileSnap,
     signal: options.signal,
     binary: options.binary,
     clientOptions: options.clientOptions,
@@ -783,10 +798,10 @@ export async function generateAcpImage(options: {
 
 /**
  * Read `useG1Credits` from the official `agy` CLI settings file
- * (`~/.gemini/antigravity-cli/settings.json`).
+ * (`$HOME/.gemini/antigravity-cli/settings.json` for the active profile).
  */
-export function agySettingsPath(): string {
-  return join(homedir(), ".gemini", "antigravity-cli", "settings.json");
+export function agySettingsPath(profile?: string): string {
+  return agySettingsPathForHome(snapshotActiveAgyProfile({ profile }).home);
 }
 
 export function getAgyCreditsStatus(settingsPath = agySettingsPath()): {

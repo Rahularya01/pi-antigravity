@@ -1,4 +1,5 @@
 import { AcpClient, type AcpClientOptions } from "./process.ts";
+import { snapshotActiveAgyProfile } from "./profiles.ts";
 import type {
   AcpRequestPermissionParams,
   AcpRequestPermissionResult,
@@ -261,16 +262,28 @@ export class AcpHost {
 
 const sharedHosts = new Map<string, AcpHost>();
 
-function sharedHostKey(cwd: string, binary?: string, dangerouslySkipPermissions?: boolean): string {
-  return `${cwd}::${binary ?? "default"}::${dangerouslySkipPermissions ? "skip" : "ask"}`;
+function sharedHostKey(
+  cwd: string,
+  profile: string,
+  binary?: string,
+  dangerouslySkipPermissions?: boolean,
+): string {
+  return `${cwd}::${profile}::${binary ?? "default"}::${dangerouslySkipPermissions ? "skip" : "ask"}`;
 }
 
 export function getSharedAcpHost(options: {
   cwd: string;
+  profile?: string;
   binary?: string;
   dangerouslySkipPermissions?: boolean;
 }): AcpHost {
-  const key = sharedHostKey(options.cwd, options.binary, options.dangerouslySkipPermissions);
+  const snapshot = snapshotActiveAgyProfile({ profile: options.profile });
+  const key = sharedHostKey(
+    options.cwd,
+    snapshot.name,
+    options.binary,
+    options.dangerouslySkipPermissions,
+  );
   const existing = sharedHosts.get(key);
   if (existing) return existing;
   const host = new AcpHost({
@@ -278,6 +291,7 @@ export function getSharedAcpHost(options: {
     clientOptions: {
       binary: options.binary,
       cwd: options.cwd,
+      env: snapshot.env,
       dangerouslySkipPermissions: options.dangerouslySkipPermissions,
     },
   });
