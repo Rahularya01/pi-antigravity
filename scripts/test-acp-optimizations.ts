@@ -171,10 +171,13 @@ const piTools: Tool[] = [
     undefined,
   );
 
-  assert.match(explainAcpError(new Error("429 RESOURCE_EXHAUSTED")).message, /\/antigravity\.usage/);
+  assert.match(explainAcpError(new Error("429 RESOURCE_EXHAUSTED")).message, /\/antigravity-usage/);
   assert.match(explainAcpError(new Error("401 unauthenticated")).message, /agy login/);
-  assert.match(explainAcpError(new Error("stalled: no activity")).message, /\/antigravity\.acp restart/);
-  assert.match(explainAcpError(new Error("CLI not found on PATH")).message, /\/antigravity\.doctor/);
+  assert.match(
+    explainAcpError(new Error("stalled: no activity")).message,
+    /\/antigravity-acp restart/,
+  );
+  assert.match(explainAcpError(new Error("CLI not found on PATH")).message, /\/antigravity-doctor/);
 }
 
 // --- 3. Wave 1: 165s tool-park turn splitting + plan artifact surfacing + observed context window ---

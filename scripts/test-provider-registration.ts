@@ -7,7 +7,10 @@ import register from "../src/index.js";
 
 type RegisteredConfig = {
   apiKey?: string;
-  oauth?: { isSubscription?: boolean };
+  oauth?: {
+    isSubscription?: boolean;
+    getApiKey?: (credentials: unknown) => string;
+  };
   models?: Array<{ id: string; sideTurnCache?: string }>;
 };
 
@@ -58,8 +61,13 @@ registerImage(api);
 assert.equal(registered?.id, "antigravity");
 assert.equal(
   registered?.config.apiKey,
+  undefined,
+  "Antigravity provider omits apiKey so Pi treats it as OAuth-only without a fake API-key login method",
+);
+assert.equal(
+  registered?.config.oauth?.getApiKey?.({}),
   ACP_AUTH_SENTINEL,
-  "Antigravity provider is strictly configured for ACP transport",
+  "Antigravity OAuth returns the ACP sentinel marker",
 );
 assert.equal(
   registered?.config.oauth?.isSubscription,
@@ -76,17 +84,15 @@ assert.deepEqual(
 assert.deepEqual(
   commands.sort(),
   [
-    "antigravity.acp",
-    "antigravity.credits",
-    "antigravity.doctor",
-    "antigravity.fetch",
-    "antigravity.image",
-    "antigravity.models",
-    "antigravity.refresh",
-    "antigravity.search",
-    "antigravity.usage",
+    "antigravity-acp",
+    "antigravity-credits",
+    "antigravity-doctor",
+    "antigravity-fetch",
+    "antigravity-image",
+    "antigravity-search",
+    "antigravity-usage",
   ],
-  "all ACP commands are registered",
+  "all non-redundant ACP commands are registered",
 );
 assert.deepEqual(
   tools.sort(),

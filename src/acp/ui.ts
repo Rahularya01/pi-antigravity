@@ -11,7 +11,6 @@ import type {
 
 const WIDGET_KEY = "antigravity-acp";
 const STATUS_KEY = "antigravity";
-const THINKING_MESSAGE = "Antigravity ACP thinking…";
 const MAX_VISIBLE_TOOLS = 6;
 const MAX_VISIBLE_PLAN = 4;
 
@@ -103,7 +102,6 @@ export class AcpUiBridge {
   beginTurn(): void {
     this.tools.clear();
     this.planEntries = [];
-    this.setWorkingMessage(THINKING_MESSAGE);
   }
 
   onToolCall(params: {
@@ -131,7 +129,6 @@ export class AcpUiBridge {
   removeToolCall(toolCallId: string): void {
     if (!this.tools.delete(toolCallId)) return;
     this.renderWidget();
-    if (this.tools.size === 0) this.setWorkingMessage(THINKING_MESSAGE);
   }
 
   onPlan(entries: Array<{ content: string; status?: string }> | undefined): void {
@@ -149,7 +146,6 @@ export class AcpUiBridge {
     if (!this.ctx?.hasUI) return;
     try {
       this.ctx.ui.setWidget(WIDGET_KEY, undefined);
-      this.ctx.ui.setWorkingMessage();
     } catch {
       // ignore
     }
@@ -186,8 +182,8 @@ export class AcpUiBridge {
     const detailParts = [loc, inputPreview].filter(Boolean);
     const header =
       detailParts.length > 0
-        ? `Antigravity ACP permission: ${toolTitle} — ${detailParts.join(" | ")}`
-        : `Antigravity ACP permission: ${toolTitle}`;
+        ? `Antigravity permission: ${toolTitle} — ${detailParts.join(" | ")}`
+        : `Antigravity permission: ${toolTitle}`;
 
     const labels = choices.map((choice) => choice.name || choice.optionId);
     try {
@@ -206,21 +202,12 @@ export class AcpUiBridge {
     }
   }
 
-  private setWorkingMessage(message: string): void {
-    if (!this.ctx?.hasUI) return;
-    try {
-      this.ctx.ui.setWorkingMessage(message);
-    } catch {
-      // UI may be detached during shutdown.
-    }
-  }
-
   private renderWidget(): void {
     if (!this.ctx?.hasUI) return;
     const lines: string[] = [];
 
     if (this.planEntries.length > 0) {
-      lines.push("Antigravity ACP plan:");
+      lines.push("Plan:");
       for (const entry of this.planEntries) {
         lines.push(`  ${statusIcon(entry.status)} ${entry.content}`);
       }
@@ -228,17 +215,7 @@ export class AcpUiBridge {
 
     const toolList = [...this.tools.values()].slice(-MAX_VISIBLE_TOOLS);
     if (toolList.length > 0) {
-      const active = toolList.find(
-        (t) => t.status === "in_progress" || t.status === "running" || t.status === "pending",
-      );
-      try {
-        this.ctx.ui.setWorkingMessage(
-          active ? `Antigravity ACP: ${active.title}` : "Antigravity ACP working…",
-        );
-      } catch {
-        // ignore
-      }
-      lines.push("Antigravity ACP tools:");
+      lines.push("Tools:");
       for (const tool of toolList) {
         const loc = tool.location ? ` (${tool.location})` : "";
         lines.push(`  ${statusIcon(tool.status)} ${tool.title}${loc}`);

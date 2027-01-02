@@ -588,13 +588,13 @@ export function classifyImageFailure(replyText: string): string {
     return "Antigravity image generation is temporarily at capacity. Try again shortly.";
   }
   if (/quota|rate.?limit|resource.?exhausted/i.test(replyText)) {
-    return "Antigravity quota limit reached. Run /antigravity.usage to check reset times.";
+    return "Antigravity quota limit reached. Run /antigravity-usage to check reset times.";
   }
   if (/policy|safety|blocked|refus|prohibit|violat/i.test(replyText)) {
     return "Antigravity declined the image request due to content policy.";
   }
   if (/unauthenticated|unauthorized|signed out|login/i.test(replyText)) {
-    return "Antigravity CLI is signed out. Run `agy login` or `/antigravity.acp login`.";
+    return "Antigravity CLI is signed out. Run `agy login` or `/login antigravity`.";
   }
   return `Antigravity ACP image generation did not produce a readable image file. Agent reply: ${redactSecrets(replyText || "(empty)")}`;
 }

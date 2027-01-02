@@ -1,7 +1,7 @@
 /**
  * Optional model-facing search tool routed strictly through official `agy acp`.
  * Disable this extension resource in `pi config` (or set ANTIGRAVITY_NO_SEARCH_TOOL=1)
- * to keep `/antigravity.search` without registering `google_search`.
+ * to keep `/antigravity-search` without registering `google_search`.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";

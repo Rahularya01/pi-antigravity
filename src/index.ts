@@ -29,14 +29,12 @@ import {
   executeSafeWebFetch,
   extractPiTools,
   fetchAcpUsage,
-  formatAcpModelsList,
   generateAcpImage,
   getActiveAgyProfile,
   getAgyCreditsStatus,
   getAgyLoginStatus,
   getContextGuardLimitTokens,
   isValidAcpMode,
-  isValidAgyProfileName,
   isValidCheckpointsArray,
   listAgyProfiles,
   loginAgyProfile,
@@ -148,32 +146,6 @@ const ACP_MARKER_CREDENTIALS: OAuthCredentials = {
   refresh: ACP_AUTH_SENTINEL,
   expires: Number.MAX_SAFE_INTEGER,
 };
-
-async function loginViaAgy(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
-  const activeProfile = getActiveAgyProfile();
-  if (supportsMultiAccountProfiles()) {
-    await loginAgyProfile({
-      profile: activeProfile,
-      signal: callbacks.signal,
-      suppressBrowserLaunch: typeof callbacks.onAuth === "function",
-      onAuthUrl: (url) => {
-        callbacks.onAuth?.({
-          url,
-          instructions:
-            "Choose your Google account in the browser on this computer, then return to Pi.",
-        });
-      },
-      onProgress: (msg) => callbacks.onProgress?.(msg),
-    });
-    return { ...ACP_MARKER_CREDENTIALS };
-  }
-  await runAgyLogin({
-    profile: activeProfile,
-    signal: callbacks.signal,
-    onProgress: (msg) => callbacks.onProgress?.(msg),
-  });
-  return { ...ACP_MARKER_CREDENTIALS };
-}
 
 async function refreshViaAgy(): Promise<OAuthCredentials> {
   return { ...ACP_MARKER_CREDENTIALS };
@@ -381,7 +353,7 @@ export default function (pi: ExtensionAPI): void {
       if (ctx.hasUI) void refresh.catch(() => {});
       else await refresh;
     } catch {
-      // Last-known-good catalog stays in place. Forced refreshes report via /antigravity.refresh.
+      // Last-known-good catalog stays in place. Re-run /login antigravity or /reload to refresh.
     }
   });
 
@@ -560,11 +532,149 @@ export default function (pi: ExtensionAPI): void {
     return nextModels;
   };
 
+  const applySwitchedProfile = async (targetProfile: string, cwd?: string) => {
+    const snap = setActiveAgyProfile(targetProfile);
+    pendingForkCandidate = undefined;
+    persistedAcpSession = undefined;
+    resumeSuppressed = true;
+    await acpManager.recycle(cwd);
+    const login = await getAgyLoginStatus({ profileSnapshot: snap });
+    if (login.accountHash) {
+      activeAccountHash = login.accountHash;
+      acpManager.setAccountHash(activeAccountHash);
+    } else {
+      activeAccountHash = undefined;
+      acpManager.setAccountHash(undefined);
+    }
+    if (
+      login.signedIn &&
+      cwd &&
+      process.env.PI_OFFLINE === undefined &&
+      resolveAcpWarmupMode() !== "off"
+    ) {
+      void acpManager.warm(cwd).catch(() => {});
+    }
+    return { snap, login };
+  };
+
+  const loginViaAgy = async (callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> => {
+    const cwd = acpManager.ui.context?.cwd;
+    const runProfileLogin = async (profile?: string) => {
+      const res = await loginAgyProfile({
+        profile,
+        signal: callbacks.signal,
+        suppressBrowserLaunch: typeof callbacks.onAuth === "function",
+        onAuthUrl: (url) => {
+          callbacks.onAuth?.({
+            url,
+            instructions:
+              "Choose your Google account in the browser on this computer, then return to Pi.",
+          });
+        },
+        onProgress: (msg) => callbacks.onProgress?.(msg),
+      });
+      await applySwitchedProfile(res.profile, cwd);
+    };
+
+    if (!supportsMultiAccountProfiles()) {
+      await runAgyLogin({
+        profile: getActiveAgyProfile(),
+        signal: callbacks.signal,
+        onProgress: (msg) => callbacks.onProgress?.(msg),
+      });
+      await refreshAccountIdentity(cwd);
+      return { ...ACP_MARKER_CREDENTIALS };
+    }
+
+    if (typeof callbacks.onSelect !== "function") {
+      await runProfileLogin(getActiveAgyProfile());
+      return { ...ACP_MARKER_CREDENTIALS };
+    }
+
+    const ADD_NEW_ID = "__add_new__";
+    const REMOVE_ID = "__remove__";
+    const BACK_ID = "__back__";
+
+    while (true) {
+      callbacks.signal?.throwIfAborted();
+      callbacks.onProgress?.("Checking Antigravity accounts…");
+      const active = getActiveAgyProfile();
+      const profiles = listAgyProfiles();
+      const statuses = await Promise.all(
+        profiles.map(async (p) => ({
+          ...p,
+          login: await getAgyLoginStatus({ profile: p.name, signal: callbacks.signal }),
+        })),
+      );
+      const options = statuses.map((item) => {
+        const marker = item.name === active ? " (active)" : "";
+        const state = item.login.signedIn ? item.login.email || "signed in" : "signed out";
+        return {
+          id: `profile:${item.name}`,
+          label: `${item.name}${marker} — ${state}`,
+        };
+      });
+      options.push({ id: ADD_NEW_ID, label: "+ Sign in with Google (new account)" });
+      const removable = statuses.filter((s) => s.name !== DEFAULT_AGY_PROFILE);
+      if (removable.length > 0) {
+        options.push({ id: REMOVE_ID, label: "Remove an account…" });
+      }
+
+      const choice = await callbacks.onSelect({
+        message: "Select Antigravity account:",
+        options,
+      });
+      if (!choice) {
+        throw new Error("Login cancelled");
+      }
+
+      if (choice === ADD_NEW_ID) {
+        await runProfileLogin(undefined);
+        return { ...ACP_MARKER_CREDENTIALS };
+      }
+
+      if (choice === REMOVE_ID) {
+        const target = await callbacks.onSelect({
+          message: "Remove which Antigravity account?",
+          options: [
+            ...removable.map((item) => ({
+              id: item.name,
+              label: `${item.name} — ${item.login.signedIn ? item.login.email || "signed in" : "signed out"}`,
+            })),
+            { id: BACK_ID, label: "← Back" },
+          ],
+        });
+        if (!target || target === BACK_ID) continue;
+        const wasActive = getActiveAgyProfile() === target;
+        if (wasActive) {
+          await acpManager.recycle(cwd);
+        }
+        await removeAgyProfile(target);
+        if (wasActive) {
+          await applySwitchedProfile(DEFAULT_AGY_PROFILE, cwd);
+        }
+        callbacks.onProgress?.(`Removed Antigravity account "${target}".`);
+        continue;
+      }
+
+      if (choice.startsWith("profile:")) {
+        const targetName = choice.slice("profile:".length);
+        const picked = statuses.find((s) => s.name === targetName);
+        if (!picked) continue;
+        if (picked.login.signedIn) {
+          await applySwitchedProfile(picked.name, cwd);
+          return { ...ACP_MARKER_CREDENTIALS };
+        }
+        await runProfileLogin(picked.name);
+        return { ...ACP_MARKER_CREDENTIALS };
+      }
+    }
+  };
+
   const providerConfig = {
     name: PROVIDER_NAME,
     baseUrl: ACP_BASE_URL,
     api: ANTIGRAVITY_API,
-    apiKey: ACP_AUTH_SENTINEL,
     models: stampSideTurnCache(initialCatalog.models),
     refreshModels: refreshModelsHandler,
     oauth: {
@@ -583,209 +693,21 @@ export default function (pi: ExtensionAPI): void {
     providerConfig as unknown as Parameters<typeof pi.registerProvider>[1],
   );
 
-  pi.registerCommand("antigravity.acp", {
+  pi.registerCommand("antigravity-acp", {
     description:
-      "Inspect or configure Antigravity ACP (status | profile [use|add|remove] | mode <default|accept-edits|auto|plan> | auto-approve [on|off] | restart | clean | debug [on|off] | reset | login)",
+      "Inspect or configure Antigravity ACP (status | mode <default|accept-edits|auto|plan> | auto-approve [on|off] | restart | clean | debug [on|off] | reset)",
     handler: async (args, ctx) => {
       acpManager.ui.setContext(ctx);
       const tokens = (args || "").trim().split(/\s+/).filter(Boolean);
       const sub = (tokens[0] || "status").toLowerCase();
 
-      const switchProfileAndRefresh = async (targetProfile: string) => {
-        const snap = setActiveAgyProfile(targetProfile);
-        pendingForkCandidate = undefined;
-        persistedAcpSession = undefined;
-        resumeSuppressed = true;
-        await acpManager.recycle(ctx.cwd);
-        const login = await getAgyLoginStatus({ profileSnapshot: snap });
-        if (login.accountHash) {
-          activeAccountHash = login.accountHash;
-          acpManager.setAccountHash(activeAccountHash);
-        } else {
-          activeAccountHash = undefined;
-          acpManager.setAccountHash(undefined);
-        }
-        if (login.signedIn && process.env.PI_OFFLINE === undefined) {
-          if (typeof ctx.modelRegistry?.refresh === "function") {
-            await ctx.modelRegistry
-              .refresh({ force: true, providers: [PROVIDER_ID] })
-              .catch(() => {});
-          }
-          if (resolveAcpWarmupMode() !== "off") {
-            void acpManager.warm(ctx.cwd).catch(() => {});
-          }
-        }
-        return { snap, login };
-      };
-
       try {
-        if (sub === "profile" || sub === "profiles" || sub === "account" || sub === "accounts") {
-          const action = (tokens[1] || "").toLowerCase();
-
-          if (action === "use" || action === "switch" || action === "select") {
-            const target = tokens[2]?.trim();
-            if (!target || !isValidAgyProfileName(target)) {
-              emitCommandOutput(
-                ctx,
-                "Usage: /antigravity.acp profile use <name>  (use `default` or a profile under ~/.agy-profiles/)",
-                "warning",
-              );
-              return;
-            }
-            const known = listAgyProfiles();
-            if (target !== DEFAULT_AGY_PROFILE && !known.some((p) => p.name === target)) {
-              emitCommandOutput(
-                ctx,
-                `Profile "${target}" was not found under ~/.agy-profiles/. Run \`/antigravity.acp profile add ${target}\` to sign into it.`,
-                "warning",
-              );
-              return;
-            }
-            const { snap, login } = await switchProfileAndRefresh(target);
-            const detail = login.signedIn
-              ? `signed in${login.email ? ` (${login.email})` : ""}`
-              : `signed out — run HOME="${snap.home}" agy login`;
-            emitCommandOutput(
-              ctx,
-              `Active Antigravity profile switched to "${snap.name}" (${detail}). Start a new chat if earlier messages must stay private.`,
-              login.signedIn ? "info" : "warning",
-            );
-            return;
-          }
-
-          if (action === "add" || action === "new" || action === "login") {
-            const requested = tokens[2]?.trim();
-            if (requested && !isValidAgyProfileName(requested)) {
-              emitCommandOutput(
-                ctx,
-                `Invalid profile name "${requested}". Use 1-64 letters, numbers, underscores, or hyphens.`,
-                "warning",
-              );
-              return;
-            }
-            const res = await loginAgyProfile({
-              profile: requested,
-              onProgress: (msg) => {
-                if (ctx.hasUI) ctx.ui.notify(msg, "info");
-              },
-              onAuthUrl: (url) => {
-                emitCommandOutput(
-                  ctx,
-                  `Open this Google sign-in link in your browser to authenticate:\n${url}`,
-                  "info",
-                );
-              },
-            });
-            const { login } = await switchProfileAndRefresh(res.profile);
-            emitCommandOutput(
-              ctx,
-              `Signed into Antigravity profile "${res.profile}"${login.email ? ` (${login.email})` : ""} and set as active.`,
-              "info",
-            );
-            return;
-          }
-
-          if (action === "remove" || action === "delete" || action === "rm") {
-            const target = tokens[2]?.trim();
-            if (!target) {
-              emitCommandOutput(ctx, "Usage: /antigravity.acp profile remove <name>", "warning");
-              return;
-            }
-            const wasActive = getActiveAgyProfile() === target;
-            if (wasActive) {
-              await acpManager.recycle(ctx.cwd);
-            }
-            await removeAgyProfile(target);
-            if (wasActive) {
-              await switchProfileAndRefresh(DEFAULT_AGY_PROFILE);
-            }
-            emitCommandOutput(
-              ctx,
-              `Removed Antigravity profile "${target}"${wasActive ? ' and switched back to "default"' : ""}.`,
-              "info",
-            );
-            return;
-          }
-
-          // List profiles (and offer an interactive switcher when UI is available)
-          const active = getActiveAgyProfile();
-          const profiles = listAgyProfiles();
-          const statuses = await Promise.all(
-            profiles.map(async (p) => ({
-              ...p,
-              login: await getAgyLoginStatus({ profile: p.name }),
-            })),
-          );
-
-          if (ctx.hasUI && !action && supportsMultiAccountProfiles()) {
-            const choices = statuses.map((item) => {
-              const marker = item.name === active ? " (active)" : "";
-              const state = item.login.signedIn ? item.login.email || "signed in" : "signed out";
-              return `${item.name}${marker} — ${state}`;
-            });
-            choices.push("+ Sign in with Google (new account)");
-            const picked = await ctx.ui.select(
-              `Antigravity CLI profiles (shared with ~/.agy-profiles/):`,
-              choices,
-            );
-            if (!picked) return;
-            if (picked.startsWith("+ ")) {
-              const res = await loginAgyProfile({
-                onProgress: (msg) => ctx.ui.notify(msg, "info"),
-                onAuthUrl: (url) =>
-                  emitCommandOutput(
-                    ctx,
-                    `Open this Google sign-in link in your browser:\n${url}`,
-                    "info",
-                  ),
-              });
-              const { login } = await switchProfileAndRefresh(res.profile);
-              emitCommandOutput(
-                ctx,
-                `Signed into Antigravity profile "${res.profile}"${login.email ? ` (${login.email})` : ""} and set as active.`,
-                "info",
-              );
-              return;
-            }
-            const idx = choices.indexOf(picked);
-            const selected = statuses[idx];
-            if (selected && selected.name !== active) {
-              const { snap, login } = await switchProfileAndRefresh(selected.name);
-              emitCommandOutput(
-                ctx,
-                `Switched Antigravity profile to "${snap.name}"${login.email ? ` (${login.email})` : ""}.`,
-                login.signedIn ? "info" : "warning",
-              );
-            }
-            return;
-          }
-
-          const lines = [
-            `Antigravity CLI profiles (active: ${active})`,
-            "",
-            ...statuses.map((item) => {
-              const marker = item.name === active ? "* " : "  ";
-              const state = item.login.signedIn
-                ? `signed in${item.login.email ? ` (${item.login.email})` : ""}`
-                : "signed out";
-              return `${marker}${item.name} — ${state} [${item.home}]`;
-            }),
-            "",
-            "Usage:",
-            "  /antigravity.acp profile use <name>     Switch active profile",
-            "  /antigravity.acp profile add [name]     Sign into a new isolated Google account (Linux)",
-            "  /antigravity.acp profile remove <name>  Log out and delete an isolated profile",
-          ];
-          emitCommandOutput(ctx, lines.join("\n"), "info");
-          return;
-        }
-
         if (sub === "mode") {
           const requested = (tokens[1] || "").toLowerCase();
           if (!requested || !isValidAcpMode(requested)) {
             emitCommandOutput(
               ctx,
-              `Current ACP mode: ${acpManager.currentMode}\nUsage: /antigravity.acp mode <${ACP_MODES.join("|")}>`,
+              `Current ACP mode: ${acpManager.currentMode}\nUsage: /antigravity-acp mode <${ACP_MODES.join("|")}>`,
               "info",
             );
             return;
@@ -817,7 +739,7 @@ export default function (pi: ExtensionAPI): void {
           }
           emitCommandOutput(
             ctx,
-            `Antigravity ACP auto-approve: ${acpManager.isAutoApprove ? "ENABLED" : "DISABLED"}\nUsage: /antigravity.acp auto-approve <on|off>`,
+            `Antigravity ACP auto-approve: ${acpManager.isAutoApprove ? "ENABLED" : "DISABLED"}\nUsage: /antigravity-acp auto-approve <on|off>`,
             "info",
           );
           return;
@@ -863,7 +785,7 @@ export default function (pi: ExtensionAPI): void {
           if (acpManager.getActiveTurn()) {
             emitCommandOutput(
               ctx,
-              "Wait for the active Antigravity turn to finish before running `/antigravity.acp clean`.",
+              "Wait for the active Antigravity turn to finish before running `/antigravity-acp clean`.",
               "warning",
             );
             return;
@@ -901,14 +823,6 @@ export default function (pi: ExtensionAPI): void {
           return;
         }
 
-        if (sub === "login") {
-          if (ctx.hasUI) ctx.ui.notify("Launching `agy acp --login`…", "info");
-          await runAgyLogin();
-          await refreshAccountIdentity(ctx.cwd);
-          emitCommandOutput(ctx, "Antigravity CLI (`agy`) login completed.", "info");
-          return;
-        }
-
         if (sub === "commands") {
           let snap = acpManager.getSnapshot();
           if (!snap.alive) {
@@ -929,7 +843,7 @@ export default function (pi: ExtensionAPI): void {
               (c) => `  /${c.name}${c.description ? ` — ${c.description.split("\n")[0]}` : ""}`,
             ),
             "",
-            "Run any Antigravity command directly with: /antigravity.acp run /<command> [args]",
+            "Run any Antigravity command directly with: /antigravity-acp run /<command> [args]",
           ];
           emitCommandOutput(ctx, cmdLines.join("\n"), "info");
           return;
@@ -943,7 +857,7 @@ export default function (pi: ExtensionAPI): void {
           if (!forward) {
             emitCommandOutput(
               ctx,
-              "Usage: /antigravity.acp run /<agy-command> [args]  (e.g. /antigravity.acp run /plan refactor auth)",
+              "Usage: /antigravity-acp run /<agy-command> [args]  (e.g. /antigravity-acp run /plan refactor auth)",
               "warning",
             );
             return;
@@ -986,16 +900,16 @@ export default function (pi: ExtensionAPI): void {
             : []),
           "",
           "Usage:",
-          "  /antigravity.acp profile [use <name>|add [name]|remove <name>]",
-          `  /antigravity.acp mode <${ACP_MODES.join("|")}>`,
-          "  /antigravity.acp auto-approve <on|off>",
-          "  /antigravity.acp commands",
-          "  /antigravity.acp run /<command> [args]",
-          "  /antigravity.acp restart",
-          "  /antigravity.acp clean",
-          "  /antigravity.acp debug [on|off]",
-          "  /antigravity.acp reset",
-          "  /antigravity.acp login",
+          `  /antigravity-acp mode <${ACP_MODES.join("|")}>`,
+          "  /antigravity-acp auto-approve <on|off>",
+          "  /antigravity-acp commands",
+          "  /antigravity-acp run /<command> [args]",
+          "  /antigravity-acp restart",
+          "  /antigravity-acp clean",
+          "  /antigravity-acp debug [on|off]",
+          "  /antigravity-acp reset",
+          "",
+          "Accounts & models: use native /login antigravity and /model.",
         ];
         emitCommandOutput(ctx, lines.join("\n"), "info");
       } catch (error) {
@@ -1005,7 +919,7 @@ export default function (pi: ExtensionAPI): void {
     },
   });
 
-  pi.registerCommand("antigravity.usage", {
+  pi.registerCommand("antigravity-usage", {
     description: "Show Antigravity quota pools via the official `agy usage` CLI",
     handler: async (_args, ctx) => {
       try {
@@ -1019,26 +933,7 @@ export default function (pi: ExtensionAPI): void {
     },
   });
 
-  pi.registerCommand("antigravity.models", {
-    description: "List Antigravity models advertised by the official `agy` CLI",
-    handler: async (_args, ctx) => {
-      try {
-        const snap = acpManager.getSnapshot();
-        let models = snap.availableModels;
-        if (models.length === 0) {
-          if (ctx.hasUI) ctx.ui.notify("Fetching Antigravity models via `agy models`…", "info");
-          const discovered = await discoverAcpModels({ cwd: ctx.cwd });
-          models = discovered.rawModels;
-        }
-        emitCommandOutput(ctx, formatAcpModelsList(models), "info");
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        emitCommandOutput(ctx, `Antigravity models failed: ${redactSecrets(msg)}`, "warning");
-      }
-    },
-  });
-
-  pi.registerCommand("antigravity.credits", {
+  pi.registerCommand("antigravity-credits", {
     description: "Check or toggle `useG1Credits` in official `agy` CLI settings",
     handler: async (args, ctx) => {
       const mode = (args || "").trim().toLowerCase();
@@ -1067,8 +962,8 @@ export default function (pi: ExtensionAPI): void {
           `Settings file: ${status.settingsPath}`,
           "",
           "Usage:",
-          "  /antigravity.credits on   - Enable `useG1Credits` in agy settings",
-          "  /antigravity.credits off  - Disable `useG1Credits` in agy settings",
+          "  /antigravity-credits on   - Enable `useG1Credits` in agy settings",
+          "  /antigravity-credits off  - Disable `useG1Credits` in agy settings",
         ];
         emitCommandOutput(ctx, lines.join("\n"), "info");
       } catch (error) {
@@ -1078,54 +973,15 @@ export default function (pi: ExtensionAPI): void {
     },
   });
 
-  pi.registerCommand("antigravity.refresh", {
-    description: "Force refresh Antigravity models from the official `agy` CLI",
-    handler: async (_args, ctx) => {
-      if (ctx.hasUI) ctx.ui.notify("Refreshing Antigravity models via `agy`…", "info");
-      try {
-        await refreshAccountIdentity(ctx.cwd);
-        if (typeof ctx.modelRegistry?.refresh === "function") {
-          const result = await ctx.modelRegistry.refresh({
-            force: true,
-            providers: [PROVIDER_ID],
-          });
-          if (result?.errors?.has(PROVIDER_ID)) {
-            throw result.errors.get(PROVIDER_ID)!;
-          }
-        } else {
-          const discovered = await discoverAcpModels({ cwd: ctx.cwd });
-          const next = resolvedCatalog(discovered.catalog, getCurrentAntigravityCatalog());
-          if (discovered.catalog.models.length > 0) {
-            applyAntigravityCatalog(next);
-          }
-        }
-        const catalog = getCurrentAntigravityCatalog();
-        const count = catalog.models.length;
-        const sample = catalog.models
-          .slice(0, 4)
-          .map((m) => m.name || m.id)
-          .join(", ");
-        emitCommandOutput(
-          ctx,
-          `Antigravity models refreshed (${count} available: ${sample}${count > 4 ? ", …" : ""})`,
-          "info",
-        );
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        emitCommandOutput(ctx, `Antigravity model refresh failed: ${redactSecrets(msg)}`, "error");
-      }
-    },
-  });
-
-  pi.registerCommand("antigravity.image", {
+  pi.registerCommand("antigravity-image", {
     description:
-      "Generate an image via official `agy acp` (usage: /antigravity.image [--ratio 16:9] [--path file.png] <prompt>)",
+      "Generate an image via official `agy acp` (usage: /antigravity-image [--ratio 16:9] [--path file.png] <prompt>)",
     handler: async (args, ctx) => {
       const parsed = parseImageCommandArgs(args || "");
       if (!parsed.prompt) {
         emitCommandOutput(
           ctx,
-          "Usage: /antigravity.image [--ratio 16:9] [--path file.png] <prompt>",
+          "Usage: /antigravity-image [--ratio 16:9] [--path file.png] <prompt>",
           "warning",
         );
         return;
@@ -1146,15 +1002,15 @@ export default function (pi: ExtensionAPI): void {
     },
   });
 
-  pi.registerCommand("antigravity.search", {
+  pi.registerCommand("antigravity-search", {
     description:
-      "Search the web via official `agy acp` (usage: /antigravity.search [--thinking] [--url <url>] <query>)",
+      "Search the web via official `agy acp` (usage: /antigravity-search [--thinking] [--url <url>] <query>)",
     handler: async (args, ctx) => {
       const parsed = parseSearchCommandArgs(args || "");
       if (!parsed.query) {
         emitCommandOutput(
           ctx,
-          "Usage: /antigravity.search [--thinking] [--url <url>] <query>",
+          "Usage: /antigravity-search [--thinking] [--url <url>] <query>",
           "warning",
         );
         return;
@@ -1175,12 +1031,12 @@ export default function (pi: ExtensionAPI): void {
     },
   });
 
-  pi.registerCommand("antigravity.fetch", {
-    description: "Read a public web page as Markdown (usage: /antigravity.fetch [--raw] <url>)",
+  pi.registerCommand("antigravity-fetch", {
+    description: "Read a public web page as Markdown (usage: /antigravity-fetch [--raw] <url>)",
     handler: async (args, ctx) => {
       const parsed = parseFetchCommandArgs(args || "");
       if (!parsed.url) {
-        emitCommandOutput(ctx, "Usage: /antigravity.fetch [--raw] <url>", "warning");
+        emitCommandOutput(ctx, "Usage: /antigravity-fetch [--raw] <url>", "warning");
         return;
       }
       try {
@@ -1197,7 +1053,7 @@ export default function (pi: ExtensionAPI): void {
     },
   });
 
-  pi.registerCommand("antigravity.doctor", {
+  pi.registerCommand("antigravity-doctor", {
     description: "Run active Antigravity ACP connectivity, sign-in, and loopback MCP diagnostics",
     handler: async (_args, ctx) => {
       const d = getLastDiagnostics();
@@ -1261,7 +1117,7 @@ export default function (pi: ExtensionAPI): void {
         `lastStatus=${d.status ?? "none"}`,
         ...(d.latencyMs !== undefined ? [`lastLatencyMs=${d.latencyMs}`] : []),
         `lastError=${d.error ? redactSecrets(d.error) : "none"}`,
-        "commands=/antigravity.acp /antigravity.usage /antigravity.models /antigravity.credits /antigravity.refresh /antigravity.doctor /antigravity.image /antigravity.search /antigravity.fetch",
+        "commands=/antigravity-acp /antigravity-usage /antigravity-credits /antigravity-doctor /antigravity-image /antigravity-search /antigravity-fetch",
       ];
       emitCommandOutput(ctx, `Antigravity doctor\n${lines.join("\n")}`);
     },

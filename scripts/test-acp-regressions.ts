@@ -143,12 +143,12 @@ assert.ok(schemaPrompt.includes('ALWAYS use Pi\'s `web_search` tool'));
     },
   } as unknown as ExtensionContext);
   ui.beginTurn();
-  const initialMsg = workingCalls.at(-1);
+  assert.equal(workingCalls.length, 0, "leaves Pi's native working/thinking indicator untouched");
   ui.onToolCall({ toolCallId: "tc-hide", title: "Read saved output", status: "in_progress" });
   assert.ok(widgetCalls.at(-1)?.includes("  ● Read saved output"));
   ui.removeToolCall("tc-hide");
   assert.equal(widgetCalls.at(-1), undefined);
-  assert.equal(workingCalls.at(-1), initialMsg);
+  assert.equal(workingCalls.length, 0, "leaves Pi's native working/thinking indicator untouched");
 }
 
 // --- #179: Usage normalization + raw billing cost + genuine overflow preservation ---

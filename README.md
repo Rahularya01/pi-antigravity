@@ -51,8 +51,8 @@ Restart Pi (or run `/reload`) after installation. To update later, run `pi updat
 
 ## Quick start
 
-1. Install the official Antigravity CLI (`agy`) and sign in with `agy login` (or run `/login antigravity` / `/antigravity.acp login` inside Pi, which delegates to `agy acp --login`).
-2. Start Pi and pick a model (use `/antigravity.models` to see all models advertised by your account):
+1. Install the official Antigravity CLI (`agy`) and run `/login antigravity` inside Pi (on Linux, this also lets you switch, add, or remove isolated `~/.agy-profiles/*` Google accounts via Pi's native selector).
+2. Start Pi and pick a model with `/model`:
 
    ```text
    /model antigravity/gemini-4-neon
@@ -62,38 +62,31 @@ Restart Pi (or run `/reload`) after installation. To update later, run `pi updat
 4. Start working:
    - Pi's coding tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `read_url_content`, and custom extensions) run natively inside Pi with Pi's diffs, hooks, and permissions.
    - Antigravity's built-in `search_web` and `image-generator` work directly inside your Antigravity session without extra nested session overhead.
-   - Native Antigravity tool permissions prompt in Pi's UI (or can be configured with `/antigravity.acp mode <default|accept-edits|auto|plan>`).
-   - Native Antigravity slash commands and skills (`/plan`, `/boost`, `/browser`, `/teamwork`, `/goal`, etc.) are available via `/antigravity.acp commands` and `/antigravity.acp run /<command> [args]`.
+   - Native Antigravity tool permissions prompt in Pi's UI (or can be configured with `/antigravity-acp mode <default|accept-edits|auto|plan>`).
+   - Native Antigravity slash commands and skills (`/plan`, `/boost`, `/browser`, `/teamwork`, `/goal`, etc.) are available via `/antigravity-acp commands` and `/antigravity-acp run /<command> [args]`.
 
 ## Commands
 
 <!-- prettier-ignore -->
 | Command | Description |
 | --- | --- |
-| `/login antigravity` | Run the official `agy acp --login` authentication flow. |
+| `/login antigravity` | Sign in, switch, add, or remove Antigravity CLI accounts (Linux multi-account picker via `~/.agy-profiles/*`, shared with `opencode-antigravity-agent`). |
 | `/model antigravity/<model-id>` | Choose an Antigravity model discovered from `agy`. |
-| `/antigravity.acp` | Show ACP server status, active profile, host stats, version, tier, session ID, mode, bridged Pi tools count, and last turn timing metrics. |
-| `/antigravity.acp profile` | List and interactively switch between official `agy` CLI profiles (`default` and `~/.agy-profiles/*`, shared with `opencode-antigravity-agent`). |
-| `/antigravity.acp profile use <name>` | Switch the active Antigravity CLI profile (recycles ACP host and refreshes models). |
-| `/antigravity.acp profile add [name]` | Sign into a new isolated Google account under `~/.agy-profiles/` via official `agy login` (Linux). |
-| `/antigravity.acp profile remove <name>` | Log out and delete an isolated profile under `~/.agy-profiles/`. |
-| `/antigravity.acp mode <default\|accept-edits\|auto\|plan>` | Switch the active ACP permission/execution mode. |
-| `/antigravity.acp auto-approve <on\|off>` | Toggle automatic approval of native ACP permission requests. |
-| `/antigravity.acp commands` | List all Antigravity native slash commands & skills (`/plan`, `/boost`, `/browser`, `/teamwork`, `/goal`, etc.). |
-| `/antigravity.acp run /<command> [args]` | Forward any native Antigravity slash command or skill directly to `agy acp`. |
-| `/antigravity.acp restart` | Gracefully recycle the shared `agy acp` host (draining active turns) and warm a fresh process. |
-| `/antigravity.acp clean` | Permanently delete the current idle session's saved Antigravity conversation copy (`agy conversations clean --yes`) while keeping Pi's transcript. |
-| `/antigravity.acp debug [on\|off]` | Toggle local timing and tool-count logs (excluding prompts, arguments, and secrets). |
-| `/antigravity.acp reset` | Close the current ACP session so the next turn starts fresh. |
-| `/antigravity.acp login` | Launch `agy acp --login`. |
-| `/antigravity.usage` | Show quota pools and reset timers via `agy usage`, highlighting low quotas. |
-| `/antigravity.models` | List available models and thinking levels via `agy models`. |
-| `/antigravity.credits [on\|off]` | Check or toggle `useG1Credits` in official `~/.gemini/antigravity-cli/settings.json`. |
-| `/antigravity.refresh` | Force refresh and persist the model catalog from `agy`. |
-| `/antigravity.image <prompt>` | Generate an image via official `agy acp` and save it under `.pi/generated-images/`. Supports `--ratio 16:9` and `--path file.png`. |
-| `/antigravity.search <query>` | Search the web via official `agy acp` (`search_web`). Supports `--thinking` and `--url <url>`. |
-| `/antigravity.fetch <url>` | Read a public web page as Markdown (direct public HTTP fetch, no Google API calls). Supports `--raw`. |
-| `/antigravity.doctor` | Actively probe CLI executable, sign-in status, ACP initialization, and authenticated loopback MCP ping. |
+| `/antigravity-acp` | Show ACP server status, active profile, host stats, version, tier, session ID, mode, bridged Pi tools count, and last turn timing metrics. |
+| `/antigravity-acp mode <default\|accept-edits\|auto\|plan>` | Switch the active ACP permission/execution mode. |
+| `/antigravity-acp auto-approve <on\|off>` | Toggle automatic approval of native ACP permission requests. |
+| `/antigravity-acp commands` | List all Antigravity native slash commands & skills (`/plan`, `/boost`, `/browser`, `/teamwork`, `/goal`, etc.). |
+| `/antigravity-acp run /<command> [args]` | Forward any native Antigravity slash command or skill directly to `agy acp`. |
+| `/antigravity-acp restart` | Gracefully recycle the shared `agy acp` host (draining active turns) and warm a fresh process. |
+| `/antigravity-acp clean` | Permanently delete the current idle session's saved Antigravity conversation copy (`agy conversations clean --yes`) while keeping Pi's transcript. |
+| `/antigravity-acp debug [on\|off]` | Toggle local timing and tool-count logs (excluding prompts, arguments, and secrets). |
+| `/antigravity-acp reset` | Close the current ACP session so the next turn starts fresh. |
+| `/antigravity-usage` | Show quota pools and reset timers via `agy usage`, highlighting low quotas. |
+| `/antigravity-credits [on\|off]` | Check or toggle `useG1Credits` in official `~/.gemini/antigravity-cli/settings.json`. |
+| `/antigravity-image <prompt>` | Generate an image via official `agy acp` and save it under `.pi/generated-images/`. Supports `--ratio 16:9` and `--path file.png`. |
+| `/antigravity-search <query>` | Search the web via official `agy acp` (`search_web`). Supports `--thinking` and `--url <url>`. |
+| `/antigravity-fetch <url>` | Read a public web page as Markdown (direct public HTTP fetch, no Google API calls). Supports `--raw`. |
+| `/antigravity-doctor` | Actively probe CLI executable, sign-in status, ACP initialization, and authenticated loopback MCP ping. |
 
 ## Tools
 
@@ -120,9 +113,9 @@ All environment variables start with `ANTIGRAVITY_` (the legacy `NOAGY_` prefix 
 | `ANTIGRAVITY_ACP_TOOL_PARK_MS` | Duration in ms before a long-running bridged Pi tool cleanly splits the ACP turn (default `165000`, ahead of `agy`'s hard 180s MCP timeout; set `0` to disable). Finished tool results resume on the same ACP session. |
 | `ANTIGRAVITY_ACP_WARMUP` | Pre-sign-in warmup policy for the shared `agy acp` host: `adaptive` (default; warms on `model_select` or when active at startup), `always`, or `off`. |
 | `ANTIGRAVITY_ACP_HOST_IDLE_MS` | Idle timeout in ms before reaping an unused shared `agy acp` process (default `3600000` / 60 min; set `0` to disable). |
-| `ANTIGRAVITY_QUOTA_WARNING_PERCENT` | Threshold percentage at or below which `/antigravity.usage` highlights pools with `[LOW QUOTA]` (default `10`; set `0` to disable). |
+| `ANTIGRAVITY_QUOTA_WARNING_PERCENT` | Threshold percentage at or below which `/antigravity-usage` highlights pools with `[LOW QUOTA]` (default `10`; set `0` to disable). |
 | `ANTIGRAVITY_FORWARD_PI_RULES` | Opt-in forwarding of Pi instructions to `_meta.antigravity.systemPrompt.append`: `1`/`global` forwards `~/.pi/agent/AGENTS.md` (or `$PI_CODING_AGENT_DIR/AGENTS.md`) only when present in Pi's `context.systemPrompt` (keeping isolated subagents scoped), and `system`/`all` forwards Pi's `context.systemPrompt` minus project `AGENTS.md`/`GEMINI.md` files auto-discovered by `agy`. |
-| `ANTIGRAVITY_WEB_FETCH_MAX_CHARS` | Character budget for `read_url_content` / `/antigravity.fetch` before spilling to a temp file (default `60000`). |
+| `ANTIGRAVITY_WEB_FETCH_MAX_CHARS` | Character budget for `read_url_content` / `/antigravity-fetch` before spilling to a temp file (default `60000`). |
 | `ANTIGRAVITY_CONTEXT_GUARD_TOKENS` | Token threshold for compacting Pi's Antigravity transcript after a settled run (default: 80% of the active model's context window; set `0` to disable). Needed because ACP session usage tracks `agy`'s conversation, not the growing Pi transcript. |
 | `ANTIGRAVITY_NO_EXTRA_TOOLS` | Set to `1` to disable registering `google_search`, `generate_image`, and `read_url_content` tools (slash commands stay available). |
 | `ANTIGRAVITY_NO_SEARCH_TOOL` | Set to `1` to disable only `google_search`. |
@@ -136,15 +129,15 @@ Starting in **0.17.0**, `pi-antigravity` is strictly ACP-only:
 
 1. Install the official `agy` CLI and run `agy login` (instead of the old third-party OAuth callback flow).
 2. Legacy direct-HTTP variables (`ANTIGRAVITY_BASE_URL`, `ANTIGRAVITY_PROXY`, `ANTIGRAVITY_CLIENT_ID`, `ANTIGRAVITY_ENTERPRISE`, etc.) and Pi-side multi-account rotation (`/antigravity.accounts`) have been removed. Manage accounts and enterprise/API-key auth directly through `agy`.
-3. Update your selected model if needed (for example `/model antigravity/gemini-4-neon` or run `/antigravity.refresh`).
+3. Update your selected model if needed (for example `/model antigravity/gemini-4-neon`, or run `/login antigravity` / `/reload` to refresh).
 
 ## Troubleshooting
 
 - **`Official agy CLI not found on PATH`:** Install the official Antigravity CLI (`agy`) and ensure it is on your `PATH`, or set `ANTIGRAVITY_ACP_BIN=/path/to/agy`.
-- **Not signed in / auth error:** Run `agy login` in your terminal or `/antigravity.acp login` in Pi.
-- **Model missing or outdated:** Run `/antigravity.refresh` (or `/antigravity.models` to inspect what `agy models` advertises).
+- **Not signed in / auth error:** Run `/login antigravity` in Pi (or `agy login` in your terminal).
+- **Model missing or outdated:** Re-run `/login antigravity` or `/reload`, then inspect `/model`.
 - **Video input:** ACP `session/prompt` currently supports `text` and `image` blocks only (matching Pi core's message content types; tracked in [#164](https://github.com/Rahularya01/pi-antigravity/issues/164)).
-- **Check diagnostics:** Run `/antigravity.doctor` or `/antigravity.acp` for sanitized runtime details.
+- **Check diagnostics:** Run `/antigravity-doctor` or `/antigravity-acp` for sanitized runtime details.
 
 ## Development
 

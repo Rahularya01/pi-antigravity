@@ -1,7 +1,7 @@
 /**
  * Optional model-facing image generation tool routed strictly through official `agy acp`.
  * Disable this extension resource in `pi config` (or set ANTIGRAVITY_NO_IMAGE_TOOL=1)
- * to keep `/antigravity.image` without registering `generate_image`.
+ * to keep `/antigravity-image` without registering `generate_image`.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";

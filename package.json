@@ -1,6 +1,6 @@
 {
   "name": "pi-antigravity",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "Antigravity ACP provider for Pi Coding Agent (via official agy CLI)",
   "author": "Rahul Arya",
   "license": "MIT",

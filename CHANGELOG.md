@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.21.0] - 2027-01-02
+
+### Added
+
+- **Native `/login antigravity` multi-account selector (`src/index.ts`):** Moved Antigravity CLI profile management into Pi's native OAuth `callbacks.onSelect` picker inside `/login antigravity` on Linux — list `default` and `~/.agy-profiles/*` accounts with live sign-in status, switch signed-in accounts immediately (recycling the shared ACP host, updating account isolation, and warming the host), sign into a new isolated Google account (`+ Sign in with Google (new account)`), re-authenticate signed-out profiles, and remove non-default profiles (`Remove an account…`).
+
+### Changed
+
+- **OAuth-only provider registration:** Removed the sentinel `apiKey` property from `providerConfig` so Pi no longer fabricates a second `"API key"` / `"Enter API key"` login method alongside `oauth`. Users run `/login antigravity` once in Pi to store the OAuth marker in `auth.json` (`oauth.getApiKey` still returns `ACP_AUTH_SENTINEL`).
+- **Native Pi working/thinking UI & cleaner footer (`src/acp/ui.ts`, `src/acp/session.ts`):** Stopped overriding `ctx.ui.setWorkingMessage(...)` (`"Antigravity ACP thinking…"`, `"Antigravity ACP working…"`), removed the `agy-acp` footer status badge, and simplified widget/permission headers to `Plan:`, `Tools:`, and `Antigravity permission: ...`.
+- **Hyphenated slash command names:** Renamed all remaining commands from dotted to hyphenated form: `/antigravity-acp`, `/antigravity-usage`, `/antigravity-credits`, `/antigravity-doctor`, `/antigravity-image`, `/antigravity-search`, and `/antigravity-fetch`, along with matching error hints and docs.
+
+### Removed
+
+- **Redundant slash commands & subcommands:** Removed `/antigravity.acp profile`, `/antigravity.acp login` (replaced by `/login antigravity`), `/antigravity.models` (use `/model`), and `/antigravity.refresh` (handled by `/login antigravity` and `/reload`).
+
 ## [0.20.0] - 2027-01-02
 
 ### Added

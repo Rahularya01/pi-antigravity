@@ -114,31 +114,31 @@ export function explainAcpError(error: unknown): {
 } {
   const raw = redactSecrets(error instanceof Error ? error.message : String(error));
   if (/quota|rate.?limit|resource.?exhausted|\b429\b/i.test(raw)) {
-    const hint = "Run /antigravity.usage to check remaining quota and reset times.";
+    const hint = "Run /antigravity-usage to check remaining quota and reset times.";
     return {
       category: "quota",
-      message: raw.includes("/antigravity.usage") ? raw : `${raw} (${hint})`,
+      message: raw.includes("/antigravity-usage") ? raw : `${raw} (${hint})`,
     };
   }
   if (/unauthenticated|unauthorized|signed out|not logged in|credential|\b401\b/i.test(raw)) {
-    const hint = "Run `agy login` or `/antigravity.acp login`, then `/antigravity.refresh`.";
+    const hint = "Run `agy login` or `/login antigravity`, then `/reload`.";
     return {
       category: "authentication",
       message: raw.includes("agy login") ? raw : `${raw} (${hint})`,
     };
   }
   if (/stalled|stopped responding|did not (answer|acknowledge)|timed out/i.test(raw)) {
-    const hint = "Run `/antigravity.acp restart` if this persists.";
+    const hint = "Run `/antigravity-acp restart` if this persists.";
     return {
       category: "timeout",
-      message: raw.includes("/antigravity.acp restart") ? raw : `${raw} (${hint})`,
+      message: raw.includes("/antigravity-acp restart") ? raw : `${raw} (${hint})`,
     };
   }
   if (/not found on PATH|not installed|could not start|exited \(code=|closed/i.test(raw)) {
-    const hint = "Run `/antigravity.doctor` to check CLI installation and ACP connectivity.";
+    const hint = "Run `/antigravity-doctor` to check CLI installation and ACP connectivity.";
     return {
       category: "connection",
-      message: raw.includes("/antigravity.doctor") ? raw : `${raw} (${hint})`,
+      message: raw.includes("/antigravity-doctor") ? raw : `${raw} (${hint})`,
     };
   }
   return { category: "unknown", message: raw };

@@ -1238,15 +1238,6 @@ export class AcpSessionManager {
   }
 
   private updateStatusBadge(): void {
-    if (!this.backend?.client.isAlive) {
-      this.ui.setStatus(undefined);
-      return;
-    }
-    const suffix = this.autoApprove
-      ? ":auto-approve"
-      : this.mode !== "default"
-        ? `:${this.mode}`
-        : "";
-    this.ui.setStatus(`agy-acp${suffix}`);
+    this.ui.setStatus(undefined);
   }
 }
