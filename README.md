@@ -72,21 +72,24 @@ Restart Pi (or run `/reload`) after installation. To update later, run `pi updat
 | --- | --- |
 | `/login antigravity` | Run the official `agy acp --login` authentication flow. |
 | `/model antigravity/<model-id>` | Choose an Antigravity model discovered from `agy`. |
-| `/antigravity.acp` | Show ACP server status, version, tier, session ID, mode, bridged Pi tools count, and auto-approve state. |
+| `/antigravity.acp` | Show ACP server status, host stats, version, tier, session ID, mode, bridged Pi tools count, and last turn timing metrics. |
 | `/antigravity.acp mode <default\|accept-edits\|auto\|plan>` | Switch the active ACP permission/execution mode. |
 | `/antigravity.acp auto-approve <on\|off>` | Toggle automatic approval of native ACP permission requests. |
 | `/antigravity.acp commands` | List all Antigravity native slash commands & skills (`/plan`, `/boost`, `/browser`, `/teamwork`, `/goal`, etc.). |
 | `/antigravity.acp run /<command> [args]` | Forward any native Antigravity slash command or skill directly to `agy acp`. |
+| `/antigravity.acp restart` | Gracefully recycle the shared `agy acp` host (draining active turns) and warm a fresh process. |
+| `/antigravity.acp clean` | Permanently delete the current idle session's saved Antigravity conversation copy (`agy conversations clean --yes`) while keeping Pi's transcript. |
+| `/antigravity.acp debug [on\|off]` | Toggle local timing and tool-count logs (excluding prompts, arguments, and secrets). |
 | `/antigravity.acp reset` | Close the current ACP session so the next turn starts fresh. |
 | `/antigravity.acp login` | Launch `agy acp --login`. |
-| `/antigravity.usage` | Show quota pools and reset timers via `agy usage`. |
+| `/antigravity.usage` | Show quota pools and reset timers via `agy usage`, highlighting low quotas. |
 | `/antigravity.models` | List available models and thinking levels via `agy models`. |
 | `/antigravity.credits [on\|off]` | Check or toggle `useG1Credits` in official `~/.gemini/antigravity-cli/settings.json`. |
 | `/antigravity.refresh` | Force refresh and persist the model catalog from `agy`. |
 | `/antigravity.image <prompt>` | Generate an image via official `agy acp` and save it under `.pi/generated-images/`. Supports `--ratio 16:9` and `--path file.png`. |
 | `/antigravity.search <query>` | Search the web via official `agy acp` (`search_web`). Supports `--thinking` and `--url <url>`. |
 | `/antigravity.fetch <url>` | Read a public web page as Markdown (direct public HTTP fetch, no Google API calls). Supports `--raw`. |
-| `/antigravity.doctor` | Show sanitized ACP provider diagnostics. |
+| `/antigravity.doctor` | Actively probe CLI executable, sign-in status, ACP initialization, and authenticated loopback MCP ping. |
 
 ## Tools
 
@@ -109,6 +112,10 @@ All environment variables start with `ANTIGRAVITY_` (the legacy `NOAGY_` prefix 
 | `ANTIGRAVITY_ACP_SANDBOX` | Set to `1` to pass `--sandbox` when launching `agy acp`. |
 | `ANTIGRAVITY_ACP_ADD_DIRS` | Path-delimiter-separated extra workspace directories passed via `--add-dir` to `agy acp`. |
 | `ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS` | Maximum silence in ms while awaiting an ACP prompt update before cancelling the stalled turn and returning an error (default `300000`; set `0` to disable). Paused while Pi executes bridged tool calls or awaits interactive permission prompts. |
+| `ANTIGRAVITY_ACP_TOOL_PARK_MS` | Duration in ms before a long-running bridged Pi tool cleanly splits the ACP turn (default `165000`, ahead of `agy`'s hard 180s MCP timeout; set `0` to disable). Finished tool results resume on the same ACP session. |
+| `ANTIGRAVITY_ACP_WARMUP` | Pre-sign-in warmup policy for the shared `agy acp` host: `adaptive` (default; warms on `model_select` or when active at startup), `always`, or `off`. |
+| `ANTIGRAVITY_ACP_HOST_IDLE_MS` | Idle timeout in ms before reaping an unused shared `agy acp` process (default `3600000` / 60 min; set `0` to disable). |
+| `ANTIGRAVITY_QUOTA_WARNING_PERCENT` | Threshold percentage at or below which `/antigravity.usage` highlights pools with `[LOW QUOTA]` (default `10`; set `0` to disable). |
 | `ANTIGRAVITY_FORWARD_PI_RULES` | Opt-in forwarding of Pi instructions to `_meta.antigravity.systemPrompt.append`: `1`/`global` forwards `~/.pi/agent/AGENTS.md` (or `$PI_CODING_AGENT_DIR/AGENTS.md`) only when present in Pi's `context.systemPrompt` (keeping isolated subagents scoped), and `system`/`all` forwards Pi's `context.systemPrompt` minus project `AGENTS.md`/`GEMINI.md` files auto-discovered by `agy`. |
 | `ANTIGRAVITY_WEB_FETCH_MAX_CHARS` | Character budget for `read_url_content` / `/antigravity.fetch` before spilling to a temp file (default `60000`). |
 | `ANTIGRAVITY_CONTEXT_GUARD_TOKENS` | Token threshold for compacting Pi's Antigravity transcript after a settled run (default: 80% of the active model's context window; set `0` to disable). Needed because ACP session usage tracks `agy`'s conversation, not the growing Pi transcript. |

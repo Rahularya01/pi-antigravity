@@ -2,20 +2,34 @@ import type { Tool } from "@earendil-works/pi-ai";
 import type { RegisteredMcpServer } from "@earendil-works/pi-coding-agent";
 import { getAntigravityRequestModelId } from "../models/models.ts";
 import { isRecord } from "../utils/util.ts";
+import type { AcpTurnCheckpoint } from "./checkpoints.ts";
+import {
+  AcpHost,
+  getSharedAcpHost,
+  type AcpHostBackend,
+  type AcpHostListener,
+  type AcpHostStats,
+} from "./host.ts";
 import {
   PiMcpToolBridge,
   buildPiToolsSystemPromptAppend,
+  computeBridgeServerName,
   filterPiToolsForAcpBridge,
+  mcpToolPrefix,
   type IncomingPiToolCall,
 } from "./mcp-bridge.ts";
-import { AcpClient, type AcpClientOptions, type AcpSessionUpdateHandler } from "./process.ts";
-import type {
-  AcpConfigOption,
-  AcpMcpServer,
-  AcpModelInfo,
-  AcpRequestPermissionParams,
-  AcpRequestPermissionResult,
-  AcpSessionUpdateNotification,
+import type { AcpTurnMetrics, AcpTurnMetricsSnapshot, AcpTurnSource } from "./metrics.ts";
+import type { AcpClient, AcpClientOptions, AcpSessionUpdateHandler } from "./process.ts";
+import {
+  AcpRpcError,
+  type AcpConfigOption,
+  type AcpMcpServer,
+  type AcpModelInfo,
+  type AcpPromptBlock,
+  type AcpPromptUsage,
+  type AcpRequestPermissionParams,
+  type AcpRequestPermissionResult,
+  type AcpSessionUpdateNotification,
 } from "./protocol.ts";
 import { computeRulesSignature } from "./rules.ts";
 import { isAcpAutoApproveEnabled, resolveAcpInitialMode, type AcpMode } from "./transport.ts";
@@ -40,6 +54,12 @@ export type AcpSessionSnapshot = {
   availableModels: AcpModelInfo[];
   availableCommands: AcpAvailableCommand[];
   piToolsBridged: number;
+  bridgeServerName?: string;
+  rebuilds?: number;
+  forks?: number;
+  debug?: boolean;
+  hostStats?: AcpHostStats;
+  lastMetrics?: AcpTurnMetricsSnapshot;
 };
 
 export type HeadlessDeniedNativeTool = {
@@ -57,10 +77,20 @@ export type ActiveAcpTurnController = {
   suspendedCalls: Map<string, IncomingPiToolCall>;
   toolRounds: number;
   lastContextUsed?: number;
+  lastContextSize?: number;
+  lastMessageId?: string;
+  lastTurnUsage?: AcpPromptUsage;
+  parkedTimedOut?: boolean;
+  parkedCallIds?: Set<string>;
+  supportsNativeSteering?: boolean;
+  metrics?: AcpTurnMetrics;
   settledPromise?: Promise<void>;
   cancel: (reason?: string) => void;
   attachSink: (sink: ActiveAcpTurnSink) => void;
   detachSink: () => void;
+  armParkTimer?: (ms: number) => void;
+  clearParkTimer?: () => void;
+  steer?: (blocks: AcpPromptBlock[], signal?: AbortSignal) => Promise<void>;
   recordHeadlessDeniedNativeTool?: (tool: HeadlessDeniedNativeTool) => void;
   pauseWatchdog?: () => void;
   resumeWatchdog?: () => void;
@@ -70,29 +100,8 @@ export type ActiveAcpTurnSink = {
   onThinking: (delta: string) => void;
   onText: (delta: string) => void;
   onToolBatch: (calls: IncomingPiToolCall[]) => void;
-  onPromptDone: (result: {
-    stopReason?: string;
-    usage?: {
-      inputTokens?: number;
-      outputTokens?: number;
-      cachedReadTokens?: number;
-      cachedWriteTokens?: number;
-      thoughtTokens?: number;
-      totalTokens?: number;
-    };
-  }) => void;
-  onPromptError: (
-    error: Error,
-    aborted: boolean,
-    usage?: {
-      inputTokens?: number;
-      outputTokens?: number;
-      cachedReadTokens?: number;
-      cachedWriteTokens?: number;
-      thoughtTokens?: number;
-      totalTokens?: number;
-    },
-  ) => void;
+  onPromptDone: (result: { stopReason?: string; usage?: AcpPromptUsage }) => void;
+  onPromptError: (error: Error, aborted: boolean, usage?: AcpPromptUsage) => void;
   onActivity?: () => void;
   onPauseWatchdog?: () => void;
   onResumeWatchdog?: () => void;
@@ -176,6 +185,13 @@ function pickAllowPermission(params: AcpRequestPermissionParams): AcpRequestPerm
     : { outcome: { outcome: "cancelled" } };
 }
 
+function isFatalResumeError(error: unknown): boolean {
+  if (!(error instanceof AcpRpcError)) return true;
+  return /quota|unauthenticated|unauthorized|rate.?limit|credential|resource.?exhausted/i.test(
+    error.message,
+  );
+}
+
 type AcpToolCall = NonNullable<AcpRequestPermissionParams["toolCall"]>;
 
 function getToolCallInput(toolCall: AcpToolCall): Record<string, unknown> | undefined {
@@ -198,7 +214,11 @@ export function isInternalPiMcpToolCall(
   bridgeServerName: string,
 ): boolean {
   if (!toolCall) return false;
-  const name = toolCall.name?.toLowerCase();
+  const rawName = toolCall.name;
+  if (rawName && rawName.startsWith(mcpToolPrefix(bridgeServerName))) {
+    return true;
+  }
+  const name = rawName?.toLowerCase();
   if (name === "call_mcp_tool") {
     const input = getToolCallInput(toolCall);
     const serverName = typeof input?.ServerName === "string" ? input.ServerName : input?.serverName;
@@ -230,20 +250,35 @@ export function isAgySpillFileRead(toolCall: AcpToolCall | undefined): boolean {
   return !!path && /(?:^|[/\\])brain[/\\][^/\\]+[/\\]\.system_generated[/\\]steps[/\\]/i.test(path);
 }
 
+export type SessionPersistencePayload = {
+  sessionId: string;
+  cwd: string;
+  firstMessageKey?: string;
+  checkpoints?: readonly AcpTurnCheckpoint[];
+  accountHash?: string;
+};
+
 /**
- * Coordinates the persistent `agy acp` process, local Pi MCP tool bridge,
- * ACP session state, model/thinking/mode synchronization, and Pi UI callbacks.
+ * Coordinates the persistent `agy acp` process (backed by a shared or isolated
+ * `AcpHost`), local Pi MCP tool bridge, ACP session state, model/thinking/mode
+ * synchronization, checkpoints/forking, metrics, and Pi UI callbacks.
  */
 export class AcpSessionManager {
   readonly ui = new AcpUiBridge();
   readonly mcpBridge = new PiMcpToolBridge("pi");
-  private readonly clientFactory: (options: AcpClientOptions) => AcpClient;
+  private readonly clientFactory?: (options: AcpClientOptions) => AcpClient;
   private readonly clientOptions: AcpClientOptions;
   private readonly enablePiToolsBridge: boolean;
-  private client?: AcpClient;
+  private readonly useSharedHost: boolean;
+  private readonly externalHost?: AcpHost;
+  private ownedHost?: AcpHost;
+  private activeHost?: AcpHost;
+  private backend?: AcpHostBackend;
+  private listenerSessionId?: string;
   private shutdownGeneration = 0;
   private sessionId?: string;
   private sessionCwd?: string;
+  private initialToolsSignature?: string;
   private bridgedToolsSignature = "";
   private forwardedRulesSignature = "";
   private mode: AcpMode;
@@ -256,25 +291,51 @@ export class AcpSessionManager {
   private tierName?: string;
   private syncedUserTurns = 0;
   private syncedFirstMessageKey: string | undefined;
+  private checkpoints: AcpTurnCheckpoint[] = [];
+  private accountHash?: string;
   private lastKnownContextUsed: number | undefined;
   private pendingCancellation: Promise<void> | undefined;
   private activeTurnAbortSignal?: AbortSignal;
   private activeTurn?: ActiveAcpTurnController;
-  private unsubscribeUpdates?: () => void;
+  private parkedContinuation?: {
+    sessionId: string;
+    callIds: Set<string>;
+    settledPromise?: Promise<void>;
+  };
   private readonly externalUpdateListeners = new Set<AcpSessionUpdateHandler>();
   private getMcpServersFn?: () => readonly RegisteredMcpServer[];
-  private onSessionIdChanged?: (sessionId: string, cwd: string, firstMessageKey?: string) => void;
+  private onSessionIdChanged?: (
+    sessionId: string,
+    cwd: string,
+    firstMessageKey?: string,
+    checkpoints?: readonly AcpTurnCheckpoint[],
+    accountHash?: string,
+  ) => void;
   private onSessionReset?: () => void;
+  private rebuilds = 0;
+  private forks = 0;
+  private debugLogging = false;
+  private lastMetrics?: AcpTurnMetricsSnapshot;
 
   constructor(options?: {
     clientOptions?: AcpClientOptions;
     clientFactory?: (options: AcpClientOptions) => AcpClient;
+    host?: AcpHost;
+    useSharedHost?: boolean;
     mode?: AcpMode;
     autoApprove?: boolean;
     enablePiToolsBridge?: boolean;
   }) {
     this.clientOptions = options?.clientOptions ?? {};
-    this.clientFactory = options?.clientFactory ?? ((opts) => new AcpClient(opts));
+    this.clientFactory = options?.clientFactory;
+    this.externalHost = options?.host;
+    // Share the workspace AcpHost only when explicitly opted in and no custom test clientOptions/factory is supplied.
+    this.useSharedHost = Boolean(
+      options?.useSharedHost &&
+      !options?.clientOptions &&
+      !options?.clientFactory &&
+      !options?.host,
+    );
     this.mode = options?.mode ?? resolveAcpInitialMode();
     this.autoApprove = options?.autoApprove ?? isAcpAutoApproveEnabled();
     this.enablePiToolsBridge = options?.enablePiToolsBridge ?? true;
@@ -285,7 +346,13 @@ export class AcpSessionManager {
   }
 
   setSessionPersistenceCallback(
-    cb: (sessionId: string, cwd: string, firstMessageKey?: string) => void,
+    cb: (
+      sessionId: string,
+      cwd: string,
+      firstMessageKey?: string,
+      checkpoints?: readonly AcpTurnCheckpoint[],
+      accountHash?: string,
+    ) => void,
   ): void {
     this.onSessionIdChanged = cb;
   }
@@ -306,9 +373,81 @@ export class AcpSessionManager {
     this.activeTurn = turn;
   }
 
+  getParkedContinuation():
+    { sessionId: string; callIds: Set<string>; settledPromise?: Promise<void> } | undefined {
+    return this.parkedContinuation;
+  }
+
+  setParkedContinuation(
+    continuation:
+      { sessionId: string; callIds: Set<string>; settledPromise?: Promise<void> } | undefined,
+  ): void {
+    this.parkedContinuation = continuation;
+  }
+
+  getAccountHash(): string | undefined {
+    return this.accountHash;
+  }
+
+  setAccountHash(accountHash: string | undefined): void {
+    this.accountHash = accountHash;
+  }
+
+  getCheckpoints(): readonly AcpTurnCheckpoint[] {
+    return this.checkpoints;
+  }
+
+  setCheckpoints(checkpoints: readonly AcpTurnCheckpoint[]): void {
+    this.checkpoints = [...checkpoints];
+  }
+
+  persistSessionState(firstMessageKey?: string): void {
+    if (!this.sessionId || !this.sessionCwd) return;
+    this.onSessionIdChanged?.(
+      this.sessionId,
+      this.sessionCwd,
+      firstMessageKey ?? this.syncedFirstMessageKey,
+      this.checkpoints.length > 0 ? this.checkpoints : undefined,
+      this.accountHash,
+    );
+  }
+
+  recordMetrics(snapshot: AcpTurnMetricsSnapshot): void {
+    this.lastMetrics = snapshot;
+    if (this.debugLogging) {
+      console.info("pi-antigravity", snapshot);
+    }
+  }
+
+  getLastMetrics(): AcpTurnMetricsSnapshot | undefined {
+    return this.lastMetrics;
+  }
+
+  get isDebugEnabled(): boolean {
+    return this.debugLogging;
+  }
+
+  setDebugEnabled(enabled: boolean): void {
+    this.debugLogging = enabled;
+  }
+
+  toggleDebug(): boolean {
+    this.debugLogging = !this.debugLogging;
+    return this.debugLogging;
+  }
+
+  incrementRebuilds(): void {
+    this.rebuilds += 1;
+  }
+
+  incrementForks(): void {
+    this.forks += 1;
+  }
+
   cancelActiveTurn(reason?: string): void {
     const turn = this.activeTurn;
     if (turn) {
+      turn.clearParkTimer?.();
       if (turn.settledPromise) {
         const p: Promise<void> = turn.settledPromise
           .catch(() => {})
@@ -379,11 +518,17 @@ export class AcpSessionManager {
     this.syncedFirstMessageKey = firstMessageKey;
   }
 
+  getHostStats(): AcpHostStats | undefined {
+    return (this.activeHost ?? this.externalHost ?? this.ownedHost)?.getStats();
+  }
+
   getSnapshot(): AcpSessionSnapshot {
+    const hostStats = this.getHostStats();
+    const client = this.backend?.client;
     return {
-      alive: this.client?.isAlive ?? false,
-      binaryPath: this.client?.binaryPath,
-      agentVersion: this.client?.agentInfo?.version,
+      alive: client?.isAlive ?? hostStats?.running ?? false,
+      binaryPath: client?.binaryPath ?? hostStats?.binaryPath,
+      agentVersion: client?.agentInfo?.version ?? hostStats?.agentVersion,
       sessionId: this.sessionId,
       cwd: this.sessionCwd,
       mode: this.mode,
@@ -394,6 +539,12 @@ export class AcpSessionManager {
       availableModels: [...this.availableModels],
       availableCommands: [...this.availableCommands],
       piToolsBridged: this.mcpBridge.currentTools.length,
+      bridgeServerName: this.mcpBridge.name,
+      rebuilds: this.rebuilds,
+      forks: this.forks,
+      debug: this.debugLogging,
+      hostStats,
+      lastMetrics: this.lastMetrics,
     };
   }
 
@@ -404,15 +555,74 @@ export class AcpSessionManager {
     };
   }
 
+  /**
+   * Proactively start and sign in the workspace `agy acp` process ahead of the first prompt.
+   */
+  async warm(cwd?: string, signal?: AbortSignal): Promise<void> {
+    const effectiveCwd = cwd || this.ui.context?.cwd || process.cwd();
+    const host = this.resolveHost(effectiveCwd);
+    await host.warm(signal);
+  }
+
+  /**
+   * Gracefully retire the active `agy acp` process so running turns finish while
+   * the next session launches on a fresh process.
+   */
+  async recycle(cwd?: string): Promise<void> {
+    const host = this.activeHost ?? this.externalHost ?? this.ownedHost;
+    if (host) {
+      await host.recycle();
+    } else if (cwd) {
+      await this.resolveHost(cwd).recycle();
+    }
+    this.detachListener();
+    this.backend = undefined;
+    this.sessionId = undefined;
+    this.initialToolsSignature = undefined;
+    this.bridgedToolsSignature = "";
+    this.forwardedRulesSignature = "";
+    this.updateStatusBadge();
+  }
+
+  /**
+   * Actively verify ACP initialization and authenticated loopback MCP bridge ping.
+   */
+  async checkHealth(
+    cwd?: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    agentVersion?: string;
+    binaryPath?: string;
+    startupMs: number;
+    mcpPingOk: boolean;
+  }> {
+    const effectiveCwd = cwd || this.ui.context?.cwd || process.cwd();
+    const host = this.resolveHost(effectiveCwd);
+    const backend = await host.get(signal);
+    let mcpPingOk = true;
+    if (this.enablePiToolsBridge) {
+      await this.mcpBridge.check();
+      mcpPingOk = true;
+    }
+    const stats = host.getStats();
+    return {
+      agentVersion: backend.client.agentInfo?.version ?? stats.agentVersion,
+      binaryPath: backend.client.binaryPath ?? stats.binaryPath,
+      startupMs: stats.startupMs,
+      mcpPingOk,
+    };
+  }
+
   async ensureSession(options: {
     cwd?: string;
     resumeSessionId?: string;
+    forkFrom?: { sessionId: string; messageId: string };
     firstMessageKey?: string;
     piTools?: readonly Tool[];
     rulesAppend?: string;
     signal?: AbortSignal;
     reset?: boolean;
-  }): Promise<{ client: AcpClient; sessionId: string; isFresh: boolean }> {
+  }): Promise<{ client: AcpClient; sessionId: string; isFresh: boolean; source: AcpTurnSource }> {
     const expectedGen = this.shutdownGeneration;
     if (options.reset) {
       await this.resetSession();
@@ -430,27 +640,40 @@ export class AcpSessionManager {
     const rulesSignature = computeRulesSignature(options.rulesAppend);
 
     if (piTools.length > 0) {
+      if (this.initialToolsSignature === undefined) {
+        this.initialToolsSignature = toolsSignature;
+      }
+      const targetServerName = computeBridgeServerName(
+        this.mcpBridge.baseName,
+        toolsSignature,
+        this.initialToolsSignature,
+      );
+      if (this.mcpBridge.name !== targetServerName) {
+        this.mcpBridge.setServerName(targetServerName);
+      }
       this.mcpBridge.setTools(piTools);
       await this.mcpBridge.start();
-      if (this.shutdownGeneration !== expectedGen && !this.client) {
+      if (this.shutdownGeneration !== expectedGen && !this.backend) {
         await this.mcpBridge.stop();
       }
       this.assertShutdownGeneration(expectedGen);
     }
 
-    const client = await this.ensureClient(cwd, expectedGen, options.signal);
+    const backend = await this.ensureBackend(cwd, expectedGen, options.signal);
+    const client = backend.client;
     this.assertShutdownGeneration(expectedGen);
 
-    // If a session was opened before Pi tools were available and tools are now present,
-    // or if forwarded rules changed (e.g. isolated subagent vs main session), start fresh.
+    // If an active session already matches cwd, toolset, and rules (and no fork/different resume is requested), reuse it.
     if (
       this.sessionId &&
+      !backend.retired &&
       this.sessionCwd === cwd &&
       (this.bridgedToolsSignature === toolsSignature || piTools.length === 0) &&
-      this.forwardedRulesSignature === rulesSignature
+      this.forwardedRulesSignature === rulesSignature &&
+      !options.forkFrom
     ) {
       if (!options.resumeSessionId || options.resumeSessionId === this.sessionId) {
-        return { client, sessionId: this.sessionId, isFresh: false };
+        return { client, sessionId: this.sessionId, isFresh: false, source: "active" };
       }
     }
 
@@ -462,24 +685,84 @@ export class AcpSessionManager {
       }
     }
 
-    const toolsAppend = buildPiToolsSystemPromptAppend(piTools);
+    const toolsAppend = buildPiToolsSystemPromptAppend(piTools, this.mcpBridge.name);
     const systemAppend = [toolsAppend, options.rulesAppend].filter(Boolean).join("\n\n");
-    const metaPayload = systemAppend
-      ? { _meta: { antigravity: { systemPrompt: { append: systemAppend } } } }
+    const baseMeta: Record<string, unknown> = systemAppend
+      ? { antigravity: { systemPrompt: { append: systemAppend } } }
       : {};
+    const metaPayload = Object.keys(baseMeta).length > 0 ? { _meta: baseMeta } : {};
 
-    // Try resuming an existing persisted ACP session when requested.
-    if (options.resumeSessionId) {
+    // 1. Try native ACP `session/fork` when branching from a shared completed turn.
+    if (options.forkFrom && client.supportsSessionFork) {
       try {
-        const loaded = await client.loadSession(
-          { sessionId: options.resumeSessionId, cwd, mcpServers, ...metaPayload },
+        const forkMeta: Record<string, unknown> = {
+          ...baseMeta,
+          jetbrains: { air: { fork: { messageId: options.forkFrom.messageId } } },
+        };
+        const forked = await client.forkSession(
+          {
+            sessionId: options.forkFrom.sessionId,
+            cwd,
+            mcpServers,
+            _meta: forkMeta,
+          },
           options.signal,
         );
         this.assertShutdownGeneration(expectedGen);
+        this.detachListener();
+        this.sessionId = forked.sessionId;
+        this.sessionCwd = cwd;
+        this.bridgedToolsSignature = toolsSignature;
+        this.forwardedRulesSignature = rulesSignature;
+        this.attachListener(backend, this.sessionId);
+        this.ingestSessionMeta(forked.models, forked.configOptions, forked._meta);
+        if (forked.modes?.currentModeId) {
+          this.absorbServerMode(forked.modes.currentModeId);
+        }
+        await this.applyModeToSession(client, this.sessionId, this.mode, options.signal);
+        this.assertShutdownGeneration(expectedGen);
+        this.incrementForks();
+        this.onSessionIdChanged?.(
+          this.sessionId,
+          cwd,
+          options.firstMessageKey,
+          this.checkpoints.length > 0 ? this.checkpoints : undefined,
+          this.accountHash,
+        );
+        this.updateStatusBadge();
+        return { client, sessionId: this.sessionId, isFresh: false, source: "fork" };
+      } catch (error) {
+        this.assertShutdownGeneration(expectedGen);
+        if (isFatalResumeError(error)) {
+          if (!(error instanceof AcpRpcError)) {
+            void this.activeHost?.recycle(backend);
+          }
+          throw error;
+        }
+        // Conversation no longer forkable — fall through to fresh session + handoff.
+      }
+    }
+
+    // 2. Try resuming an existing persisted ACP session (preferring `session/resume`, falling back to `session/load`).
+    if (options.resumeSessionId && !options.forkFrom) {
+      try {
+        const useResume = client.supportsSessionResume;
+        const loaded = useResume
+          ? await client.resumeSession(
+              { sessionId: options.resumeSessionId, cwd, mcpServers, ...metaPayload },
+              options.signal,
+            )
+          : await client.loadSession(
+              { sessionId: options.resumeSessionId, cwd, mcpServers, ...metaPayload },
+              options.signal,
+            );
+        this.assertShutdownGeneration(expectedGen);
+        this.detachListener();
         this.sessionId = loaded.sessionId || options.resumeSessionId;
         this.sessionCwd = cwd;
         this.bridgedToolsSignature = toolsSignature;
         this.forwardedRulesSignature = rulesSignature;
+        this.attachListener(backend, this.sessionId);
         this.ingestSessionMeta(loaded.models, loaded.configOptions, loaded._meta);
         if (loaded.modes?.currentModeId) {
           this.absorbServerMode(loaded.modes.currentModeId);
@@ -487,13 +770,26 @@ export class AcpSessionManager {
         await this.applyModeToSession(client, this.sessionId, this.mode, options.signal);
         this.assertShutdownGeneration(expectedGen);
         this.updateStatusBadge();
-        return { client, sessionId: this.sessionId, isFresh: false };
-      } catch {
+        return {
+          client,
+          sessionId: this.sessionId,
+          isFresh: false,
+          source: useResume ? "resume" : "load",
+        };
+      } catch (error) {
         this.assertShutdownGeneration(expectedGen);
-        // Fall through and create a fresh session.
+        if (isFatalResumeError(error)) {
+          if (!(error instanceof AcpRpcError)) {
+            void this.activeHost?.recycle(backend);
+          }
+          throw error;
+        }
+        // Session missing or expired — fall through and create a fresh session.
+        this.incrementRebuilds();
       }
     }
 
+    // 3. Create a fresh session.
     const created = await client
       .newSession(
         {
@@ -505,21 +801,33 @@ export class AcpSessionManager {
       )
       .catch((error: unknown) => {
         this.assertShutdownGeneration(expectedGen);
+        if (!(error instanceof AcpRpcError)) {
+          void this.activeHost?.recycle(backend);
+        }
         throw error;
       });
     this.assertShutdownGeneration(expectedGen);
+    this.detachListener();
     this.sessionId = created.sessionId;
     this.sessionCwd = cwd;
     this.bridgedToolsSignature = toolsSignature;
     this.forwardedRulesSignature = rulesSignature;
     this.syncedUserTurns = 0;
     this.syncedFirstMessageKey = undefined;
+    this.checkpoints = [];
+    this.attachListener(backend, this.sessionId);
     this.ingestSessionMeta(created.models, created.configOptions, created._meta);
     await this.applyModeToSession(client, this.sessionId, this.mode, options.signal);
     this.assertShutdownGeneration(expectedGen);
-    this.onSessionIdChanged?.(this.sessionId, cwd, options.firstMessageKey);
+    this.onSessionIdChanged?.(
+      this.sessionId,
+      cwd,
+      options.firstMessageKey,
+      undefined,
+      this.accountHash,
+    );
     this.updateStatusBadge();
-    return { client, sessionId: this.sessionId, isFresh: true };
+    return { client, sessionId: this.sessionId, isFresh: true, source: "new" };
   }
 
   async syncModelAndThinking(options: {
@@ -527,7 +835,8 @@ export class AcpSessionManager {
     thinkingLevel?: string;
     signal?: AbortSignal;
   }): Promise<string> {
-    if (!this.client?.isAlive || !this.sessionId) {
+    const client = this.backend?.client;
+    if (!client?.isAlive || !this.sessionId) {
       return options.modelId;
     }
 
@@ -550,7 +859,7 @@ export class AcpSessionManager {
           : undefined;
 
       if (targetModelValue && targetModelValue !== this.currentModelId) {
-        const res = await this.client.setConfigOption(
+        const res = await client.setConfigOption(
           this.sessionId,
           modelOption.id,
           targetModelValue,
@@ -568,7 +877,7 @@ export class AcpSessionManager {
       );
       const mappedThought = mapThinkingLevelToAcp(options.thinkingLevel, thoughtValues);
       if (refreshedThought && mappedThought && mappedThought !== this.currentThoughtLevel) {
-        const res = await this.client.setConfigOption(
+        const res = await client.setConfigOption(
           this.sessionId,
           refreshedThought.id,
           mappedThought,
@@ -602,7 +911,7 @@ export class AcpSessionManager {
 
     if (targetRuntime !== this.currentModelId) {
       try {
-        await this.client.setModel(this.sessionId, targetRuntime, options.signal);
+        await client.setModel(this.sessionId, targetRuntime, options.signal);
         this.currentModelId = targetRuntime;
       } catch {
         // Ignore if the server already has the requested model or rejects unknown aliases.
@@ -613,8 +922,9 @@ export class AcpSessionManager {
 
   async setMode(mode: AcpMode, signal?: AbortSignal): Promise<void> {
     this.mode = mode;
-    if (this.client?.isAlive && this.sessionId) {
-      await this.applyModeToSession(this.client, this.sessionId, mode, signal);
+    const client = this.backend?.client;
+    if (client?.isAlive && this.sessionId) {
+      await this.applyModeToSession(client, this.sessionId, mode, signal);
     }
     this.updateStatusBadge();
   }
@@ -622,48 +932,60 @@ export class AcpSessionManager {
   async resetSession(): Promise<void> {
     this.cancelActiveTurn("Antigravity ACP session reset");
     await this.waitForCancellation(2_000);
+    this.parkedContinuation = undefined;
     const oldSessionId = this.sessionId;
+    const client = this.backend?.client;
+    this.detachListener();
     this.sessionId = undefined;
     this.sessionCwd = undefined;
     this.bridgedToolsSignature = "";
     this.forwardedRulesSignature = "";
     this.syncedUserTurns = 0;
     this.syncedFirstMessageKey = undefined;
+    this.checkpoints = [];
     this.lastKnownContextUsed = undefined;
     this.currentModelId = undefined;
     this.currentThoughtLevel = undefined;
     this.onSessionReset?.();
-    if (oldSessionId && this.client?.isAlive) {
-      await this.client.closeSession(oldSessionId);
+    if (oldSessionId && client?.isAlive) {
+      await client.closeSession(oldSessionId);
     }
+    this.activeHost?.touch();
     this.updateStatusBadge();
   }
 
   async shutdown(): Promise<void> {
     this.shutdownGeneration++;
     this.cancelActiveTurn("Antigravity ACP shutdown");
+    this.parkedContinuation = undefined;
     this.ui.clearTurn();
     this.ui.setStatus(undefined);
     const oldSessionId = this.sessionId;
+    const client = this.backend?.client;
+    this.detachListener();
     this.sessionId = undefined;
     this.sessionCwd = undefined;
+    this.initialToolsSignature = undefined;
     this.bridgedToolsSignature = "";
     this.forwardedRulesSignature = "";
     this.syncedUserTurns = 0;
     this.syncedFirstMessageKey = undefined;
+    this.checkpoints = [];
     this.lastKnownContextUsed = undefined;
     this.currentModelId = undefined;
     this.currentThoughtLevel = undefined;
-    this.unsubscribeUpdates?.();
-    this.unsubscribeUpdates = undefined;
-    const client = this.client;
-    this.client = undefined;
+    this.backend = undefined;
+
+    const ownedHost = this.ownedHost;
+    this.ownedHost = undefined;
+    this.activeHost = undefined;
     try {
-      if (client) {
-        if (oldSessionId && client.isAlive) {
-          await client.closeSession(oldSessionId);
-        }
-        if ((await client.stop()) === "unconfirmed") {
+      if (oldSessionId && client?.isAlive) {
+        await client.closeSession(oldSessionId);
+      }
+      if (ownedHost) {
+        const results = await ownedHost.stop();
+        if (results.includes("unconfirmed")) {
           const message = "Antigravity ACP child process did not confirm exit after SIGKILL";
           const context = this.ui.context;
           if (context?.hasUI) {
@@ -684,86 +1006,137 @@ export class AcpSessionManager {
     }
   }
 
-  private async ensureClient(
-    cwd: string,
-    expectedGen: number,
-    signal?: AbortSignal,
-  ): Promise<AcpClient> {
-    this.assertShutdownGeneration(expectedGen);
-    if (this.client?.isAlive) {
-      return this.client;
+  private resolveHost(cwd: string): AcpHost {
+    if (this.externalHost) {
+      this.activeHost = this.externalHost;
+      return this.externalHost;
     }
-    this.unsubscribeUpdates?.();
-    this.sessionId = undefined;
-    this.syncedUserTurns = 0;
-    this.syncedFirstMessageKey = undefined;
+    if (this.useSharedHost) {
+      const shared = getSharedAcpHost({
+        cwd,
+        binary: this.clientOptions.binary,
+        dangerouslySkipPermissions:
+          this.clientOptions.dangerouslySkipPermissions ?? this.autoApprove,
+      });
+      this.activeHost = shared;
+      return shared;
+    }
+    if (!this.ownedHost) {
+      this.ownedHost = new AcpHost({
+        cwd,
+        clientOptions: {
+          ...this.clientOptions,
+          cwd: this.clientOptions.cwd ?? cwd,
+          dangerouslySkipPermissions:
+            this.clientOptions.dangerouslySkipPermissions ?? this.autoApprove,
+        },
+        clientFactory: this.clientFactory,
+      });
+    }
+    this.activeHost = this.ownedHost;
+    return this.ownedHost;
+  }
 
-    const client = this.clientFactory({
-      ...this.clientOptions,
-      cwd,
-      dangerouslySkipPermissions: this.clientOptions.dangerouslySkipPermissions ?? this.autoApprove,
-      onExit: (info) => {
-        if (this.client === client) {
+  private detachListener(): void {
+    if (this.backend && this.listenerSessionId) {
+      this.backend.listeners.delete(this.listenerSessionId);
+    }
+    this.listenerSessionId = undefined;
+  }
+
+  private attachListener(backend: AcpHostBackend, sessionId: string): void {
+    this.detachListener();
+    const listener: AcpHostListener = {
+      busy: () => Boolean(this.activeTurn),
+      onUpdate: (notification) => {
+        this.handleNotification(notification);
+      },
+      onPermission: async (params) => {
+        return this.handlePermissionRequest(params);
+      },
+      onClosed: () => {
+        if (this.backend === backend) {
           this.cancelActiveTurn("Antigravity ACP process exited");
+          this.parkedContinuation = undefined;
+          this.backend = undefined;
+          this.listenerSessionId = undefined;
           this.sessionId = undefined;
+          this.initialToolsSignature = undefined;
           this.syncedUserTurns = 0;
           this.syncedFirstMessageKey = undefined;
           this.updateStatusBadge();
         }
-        this.clientOptions.onExit?.(info);
       },
-    });
+    };
+    backend.listeners.set(sessionId, listener);
+    this.listenerSessionId = sessionId;
+  }
 
-    client.setPermissionHandler(async (params) => {
-      if (isInternalPiMcpToolCall(params.toolCall, this.mcpBridge.name)) {
-        return pickAllowPermission(params);
-      }
-      const awaitsInteractiveUi = Boolean(this.ui.context?.hasUI && !this.autoApprove);
-      if (awaitsInteractiveUi) {
-        this.activeTurn?.pauseWatchdog?.();
-      }
-      let decision: AcpRequestPermissionResult;
-      try {
-        decision = await this.ui.requestPermission(params, {
-          autoApprove: this.autoApprove,
-          signal: this.activeTurnAbortSignal,
-        });
-      } finally {
-        if (awaitsInteractiveUi) {
-          this.activeTurn?.resumeWatchdog?.();
-        }
-      }
-      if (
-        !this.ui.context?.hasUI &&
-        !this.autoApprove &&
-        decision.outcome.outcome === "cancelled"
-      ) {
-        const nativeName =
-          params.toolCall?.name || params.toolCall?.title || params.toolCall?.kind || "native_tool";
-        this.activeTurn?.recordHeadlessDeniedNativeTool?.({
-          name: nativeName,
-          kind: params.toolCall?.kind,
-          title: params.toolCall?.title,
-        });
-      }
-      return decision;
-    });
-
-    this.unsubscribeUpdates = client.onSessionUpdate((notification) => {
-      this.handleNotification(notification);
-    });
-
-    this.client = client;
+  private async handlePermissionRequest(
+    params: AcpRequestPermissionParams,
+  ): Promise<AcpRequestPermissionResult> {
+    if (isInternalPiMcpToolCall(params.toolCall, this.mcpBridge.name)) {
+      return pickAllowPermission(params);
+    }
+    const awaitsInteractiveUi = Boolean(this.ui.context?.hasUI && !this.autoApprove);
+    if (awaitsInteractiveUi) {
+      this.activeTurn?.pauseWatchdog?.();
+    }
+    let decision: AcpRequestPermissionResult;
     try {
-      await client.start(signal);
+      decision = await this.ui.requestPermission(params, {
+        autoApprove: this.autoApprove,
+        signal: this.activeTurnAbortSignal,
+      });
+    } finally {
+      if (awaitsInteractiveUi) {
+        this.activeTurn?.resumeWatchdog?.();
+      }
+    }
+    if (!this.ui.context?.hasUI && !this.autoApprove && decision.outcome.outcome === "cancelled") {
+      const nativeName =
+        params.toolCall?.name || params.toolCall?.title || params.toolCall?.kind || "native_tool";
+      this.activeTurn?.recordHeadlessDeniedNativeTool?.({
+        name: nativeName,
+        kind: params.toolCall?.kind,
+        title: params.toolCall?.title,
+      });
+    }
+    return decision;
+  }
+
+  private async ensureBackend(
+    cwd: string,
+    expectedGen: number,
+    signal?: AbortSignal,
+  ): Promise<AcpHostBackend> {
+    this.assertShutdownGeneration(expectedGen);
+    const host = this.resolveHost(cwd);
+    if (this.backend && !this.backend.retired && this.backend.client.isAlive) {
+      host.touch();
+      return this.backend;
+    }
+
+    this.detachListener();
+    this.sessionId = undefined;
+    this.initialToolsSignature = undefined;
+    this.syncedUserTurns = 0;
+    this.syncedFirstMessageKey = undefined;
+
+    let backend: AcpHostBackend;
+    try {
+      backend = await host.get(signal);
     } finally {
       if (this.shutdownGeneration !== expectedGen) {
-        await client.stop().catch(() => {});
+        if (this.ownedHost) {
+          await this.ownedHost.stop().catch(() => {});
+        }
         this.assertShutdownGeneration(expectedGen);
       }
     }
+    this.backend = backend;
     this.updateStatusBadge();
-    return client;
+    return backend;
   }
 
   private handleNotification(notification: AcpSessionUpdateNotification): void {
@@ -855,7 +1228,7 @@ export class AcpSessionManager {
   }
 
   private updateStatusBadge(): void {
-    if (!this.client?.isAlive) {
+    if (!this.backend?.client.isAlive) {
       this.ui.setStatus(undefined);
       return;
     }

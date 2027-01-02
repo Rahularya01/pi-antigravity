@@ -20,10 +20,10 @@ import {
   ACP_AUTH_SENTINEL,
   ACP_MODES,
   AcpSessionManager,
+  cleanAgyConversation,
   describeAntigravityTransport,
   discoverAcpModels,
   exceedsContextGuardLimit,
-  getContextGuardLimitTokens,
   executeAcpSearch,
   executeSafeWebFetch,
   extractPiTools,
@@ -31,14 +31,21 @@ import {
   formatAcpModelsList,
   generateAcpImage,
   getAgyCreditsStatus,
+  getAgyLoginStatus,
+  getContextGuardLimitTokens,
   isValidAcpMode,
+  isValidCheckpointsArray,
   parseFetchCommandArgs,
   parseImageCommandArgs,
   parseSearchCommandArgs,
+  resolveAcpWarmupMode,
+  resolveAgyBinary,
   runAgyLogin,
   setAgyCreditsEnabled,
+  shutdownAllSharedAcpHosts,
   shutdownScopedAcpHelper,
   streamAntigravityAcp,
+  type AcpTurnCheckpoint,
 } from "./acp/index.ts";
 import { getLastDiagnostics } from "./diagnostics/index.ts";
 import {
@@ -82,9 +89,14 @@ function emitCommandOutput(
 export type PersistedAcpSession = {
   sessionId: string;
   firstMessageKey?: string;
+  checkpoints?: AcpTurnCheckpoint[];
+  accountHash?: string;
 };
 
-export function inspectPersistedAcpSession(ctx: ExtensionContext | undefined): {
+export function inspectPersistedAcpSession(
+  ctx: ExtensionContext | undefined,
+  expectedAccountHash?: string,
+): {
   persisted?: PersistedAcpSession;
   compactedSinceLastSession: boolean;
 } {
@@ -103,13 +115,19 @@ export function inspectPersistedAcpSession(ctx: ExtensionContext | undefined): {
     const sessionId = typeof entry.data.sessionId === "string" ? entry.data.sessionId : undefined;
     const cwd = typeof entry.data.cwd === "string" ? entry.data.cwd : undefined;
     if (!sessionId || (cwd && ctx?.cwd && cwd !== ctx.cwd)) continue;
+    const accountHash =
+      typeof entry.data.accountHash === "string" ? entry.data.accountHash : undefined;
+    if (expectedAccountHash && accountHash && accountHash !== expectedAccountHash) continue;
     if (sawNewerCompaction) {
       return { persisted: undefined, compactedSinceLastSession: true };
     }
     const firstMessageKey =
       typeof entry.data.firstMessageKey === "string" ? entry.data.firstMessageKey : undefined;
+    const checkpoints = isValidCheckpointsArray(entry.data.checkpoints)
+      ? entry.data.checkpoints
+      : undefined;
     return {
-      persisted: { sessionId, firstMessageKey },
+      persisted: { sessionId, firstMessageKey, checkpoints, accountHash },
       compactedSinceLastSession: false,
     };
   }
@@ -161,30 +179,64 @@ function registerCompatApiProvider(streamHandler: StreamHandler): void {
 }
 
 export default function (pi: ExtensionAPI): void {
-  const acpManager = new AcpSessionManager();
-  const helperAcpManager = new AcpSessionManager({ enablePiToolsBridge: false });
-  const activeOneShotDisposers = new Set<() => Promise<void>>();
-  let helperBusy = false;
+  const acpManager = new AcpSessionManager({ useSharedHost: true });
+  const activeHelperDisposers = new Set<() => Promise<void>>();
   let sessionLifecycleActive = false;
   let inMainTurn = false;
   let persistedAcpSession: PersistedAcpSession | undefined;
+  let pendingForkCandidate:
+    { sessionId: string; checkpoints: readonly AcpTurnCheckpoint[] } | undefined;
+  let activeAccountHash: string | undefined;
   let resumeSuppressed = false;
+  let nextAllowSlashCommand = false;
   let contextCompacting = false;
   let contextGuardFailures = 0;
+
+  const refreshAccountIdentity = async (cwd?: string) => {
+    const status = await getAgyLoginStatus();
+    if (!status.signedIn) return;
+    if (activeAccountHash && status.accountHash && status.accountHash !== activeAccountHash) {
+      activeAccountHash = status.accountHash;
+      acpManager.setAccountHash(activeAccountHash);
+      persistedAcpSession = undefined;
+      pendingForkCandidate = undefined;
+      resumeSuppressed = true;
+      await acpManager.recycle(cwd);
+      return;
+    }
+    if (status.accountHash) {
+      activeAccountHash = status.accountHash;
+      acpManager.setAccountHash(activeAccountHash);
+    }
+  };
 
   if (typeof pi.getMcpServers === "function") {
     acpManager.setMcpServersProvider(() => pi.getMcpServers());
   }
-  acpManager.setSessionPersistenceCallback((sessionId, cwd, firstMessageKey) => {
-    persistedAcpSession = { sessionId, firstMessageKey };
-    if (typeof pi.appendEntry !== "function") return;
-    try {
-      pi.appendEntry(ACP_SESSION_ENTRY_TYPE, { sessionId, cwd, firstMessageKey });
-      resumeSuppressed = false;
-    } catch {
-      // Session persistence is best-effort (e.g. in-memory print mode).
-    }
-  });
+  acpManager.setSessionPersistenceCallback(
+    (sessionId, cwd, firstMessageKey, checkpoints, accountHash) => {
+      const resolvedAccount = accountHash ?? activeAccountHash;
+      persistedAcpSession = {
+        sessionId,
+        firstMessageKey,
+        checkpoints: checkpoints ? [...checkpoints] : undefined,
+        accountHash: resolvedAccount,
+      };
+      if (typeof pi.appendEntry !== "function") return;
+      try {
+        pi.appendEntry(ACP_SESSION_ENTRY_TYPE, {
+          sessionId,
+          cwd,
+          firstMessageKey,
+          ...(checkpoints && checkpoints.length > 0 ? { checkpoints } : {}),
+          ...(resolvedAccount ? { accountHash: resolvedAccount } : {}),
+        });
+        resumeSuppressed = false;
+      } catch {
+        // Session persistence is best-effort (e.g. in-memory print mode).
+      }
+    },
+  );
   acpManager.setSessionResetCallback(() => {
     persistedAcpSession = undefined;
     resumeSuppressed = true;
@@ -218,36 +270,33 @@ export default function (pi: ExtensionAPI): void {
       const helperOptions: AntigravityStreamOptions = options?.reasoning
         ? options
         : { ...options, reasoning: "low" };
-      if (!helperBusy) {
-        helperBusy = true;
-        const s = streamAntigravityAcp(model, context, helperOptions, helperAcpManager, {
-          forceFreshSession: true,
-          cwd,
-        });
-        void s
-          .result()
-          .catch(() => {})
-          .finally(() => {
-            helperBusy = false;
-          });
-        return s;
-      }
-      const oneShot = new AcpSessionManager({ enablePiToolsBridge: false });
+      // Multiplex ephemeral helper sessions onto the workspace's shared warm AcpHost
+      // (zero extra ~260 MB process) and clean up the throwaway conversation afterward.
+      const ephemeral = new AcpSessionManager({
+        useSharedHost: true,
+        enablePiToolsBridge: false,
+      });
       let closing: Promise<void> | undefined;
-      const disposeOneShot = (): Promise<void> =>
-        (closing ??= oneShot
-          .shutdown()
-          .catch(() => {})
-          .finally(() => {
-            activeOneShotDisposers.delete(disposeOneShot);
-          }));
-      activeOneShotDisposers.add(disposeOneShot);
-      const s = streamAntigravityAcp(model, context, helperOptions, oneShot, { cwd });
+      const disposeHelper = (): Promise<void> =>
+        (closing ??= (async () => {
+          const helperSid = ephemeral.getSnapshot().sessionId;
+          await ephemeral.shutdown().catch(() => {});
+          if (helperSid) {
+            await cleanAgyConversation(helperSid).catch(() => {});
+          }
+        })().finally(() => {
+          activeHelperDisposers.delete(disposeHelper);
+        }));
+      activeHelperDisposers.add(disposeHelper);
+      const s = streamAntigravityAcp(model, context, helperOptions, ephemeral, {
+        forceFreshSession: true,
+        cwd,
+      });
       void s
         .result()
         .catch(() => {})
         .finally(() => {
-          void disposeOneShot();
+          void disposeHelper();
         });
       return s;
     }
@@ -256,15 +305,22 @@ export default function (pi: ExtensionAPI): void {
     const hasLiveEntries = typeof liveCtx?.sessionManager?.getEntries === "function";
     const inspected =
       !resumeSuppressed && hasLiveEntries
-        ? inspectPersistedAcpSession(liveCtx)
+        ? inspectPersistedAcpSession(liveCtx, activeAccountHash)
         : { persisted: persistedAcpSession, compactedSinceLastSession: false };
     if (!resumeSuppressed && hasLiveEntries) {
       persistedAcpSession = inspected.persisted;
     }
+    const forkCandidate = pendingForkCandidate;
+    pendingForkCandidate = undefined;
+    const allowSlashCommand = nextAllowSlashCommand;
+    nextAllowSlashCommand = false;
     return streamAntigravityAcp(model, context, options, acpManager, {
       resumeSessionId: inspected.persisted?.sessionId,
       resumeFirstMessageKey: inspected.persisted?.firstMessageKey,
+      resumeCheckpoints: inspected.persisted?.checkpoints,
+      forkCandidate,
       compactedSinceLastSession: inspected.compactedSinceLastSession,
+      allowSlashCommand,
       cwd: liveCtx?.cwd,
     });
   };
@@ -278,8 +334,16 @@ export default function (pi: ExtensionAPI): void {
     inMainTurn = false;
     acpManager.ui.setContext(ctx);
     resumeSuppressed = false;
-    persistedAcpSession = inspectPersistedAcpSession(ctx).persisted;
+    pendingForkCandidate = undefined;
+    persistedAcpSession = inspectPersistedAcpSession(ctx, activeAccountHash).persisted;
     if (process.env.PI_OFFLINE !== undefined) return;
+    if (ctx.hasUI && ctx.cwd) {
+      void refreshAccountIdentity(ctx.cwd).catch(() => {});
+      const warmup = resolveAcpWarmupMode();
+      if (warmup === "always" || (warmup === "adaptive" && ctx.model?.provider === PROVIDER_ID)) {
+        void acpManager.warm(ctx.cwd).catch(() => {});
+      }
+    }
     if (typeof ctx.modelRegistry?.refresh !== "function") return;
     try {
       const refresh = ctx.modelRegistry.refresh({ providers: [PROVIDER_ID] });
@@ -344,7 +408,12 @@ export default function (pi: ExtensionAPI): void {
   pi.on("model_select", async (event, ctx) => {
     acpManager.ui.setContext(ctx);
     if (event.model.provider !== PROVIDER_ID) return;
-    if (!acpManager.getSnapshot().alive) return;
+    if (!acpManager.getSnapshot().alive) {
+      if (process.env.PI_OFFLINE === undefined && resolveAcpWarmupMode() !== "off") {
+        void acpManager.warm(ctx.cwd).catch(() => {});
+      }
+      return;
+    }
     try {
       await acpManager.syncModelAndThinking({
         modelId: event.model.id,
@@ -369,25 +438,40 @@ export default function (pi: ExtensionAPI): void {
     }
   });
 
+  const captureForkCandidate = () => {
+    const sid = acpManager.getSnapshot().sessionId ?? persistedAcpSession?.sessionId;
+    const cps =
+      acpManager.getCheckpoints().length > 0
+        ? [...acpManager.getCheckpoints()]
+        : persistedAcpSession?.checkpoints
+          ? [...persistedAcpSession.checkpoints]
+          : [];
+    pendingForkCandidate = sid && cps.length > 0 ? { sessionId: sid, checkpoints: cps } : undefined;
+  };
+
   pi.on("session_before_switch", async () => {
+    pendingForkCandidate = undefined;
     persistedAcpSession = undefined;
     resumeSuppressed = true;
     await acpManager.resetSession();
   });
 
   pi.on("session_before_fork", async () => {
+    captureForkCandidate();
     persistedAcpSession = undefined;
     resumeSuppressed = true;
     await acpManager.resetSession();
   });
 
   pi.on("session_tree", async () => {
+    captureForkCandidate();
     persistedAcpSession = undefined;
     resumeSuppressed = true;
     await acpManager.resetSession();
   });
 
   pi.on("session_compact", async () => {
+    pendingForkCandidate = undefined;
     persistedAcpSession = undefined;
     resumeSuppressed = true;
     await acpManager.resetSession();
@@ -396,13 +480,14 @@ export default function (pi: ExtensionAPI): void {
   pi.on("session_shutdown", async () => {
     sessionLifecycleActive = false;
     inMainTurn = false;
+    pendingForkCandidate = undefined;
     persistedAcpSession = undefined;
     resumeSuppressed = true;
     await Promise.allSettled([
       acpManager.shutdown(),
-      helperAcpManager.shutdown(),
+      ...Array.from(activeHelperDisposers, (dispose) => dispose()),
       shutdownScopedAcpHelper(),
-      ...Array.from(activeOneShotDisposers, (dispose) => dispose()),
+      shutdownAllSharedAcpHosts(),
     ]);
   });
 
@@ -469,7 +554,7 @@ export default function (pi: ExtensionAPI): void {
 
   pi.registerCommand("antigravity.acp", {
     description:
-      "Inspect or configure Antigravity ACP (status | mode <default|accept-edits|auto|plan> | auto-approve [on|off] | reset | login)",
+      "Inspect or configure Antigravity ACP (status | mode <default|accept-edits|auto|plan> | auto-approve [on|off] | restart | clean | debug [on|off] | reset | login)",
     handler: async (args, ctx) => {
       acpManager.ui.setContext(ctx);
       const tokens = (args || "").trim().split(/\s+/).filter(Boolean);
@@ -519,7 +604,73 @@ export default function (pi: ExtensionAPI): void {
           return;
         }
 
+        if (sub === "debug") {
+          const flag = (tokens[1] || "").toLowerCase();
+          let enabled: boolean;
+          if (flag === "on" || flag === "true" || flag === "1") {
+            acpManager.setDebugEnabled(true);
+            enabled = true;
+          } else if (flag === "off" || flag === "false" || flag === "0") {
+            acpManager.setDebugEnabled(false);
+            enabled = false;
+          } else {
+            enabled = acpManager.toggleDebug();
+          }
+          emitCommandOutput(
+            ctx,
+            enabled
+              ? "Antigravity ACP local timing/count logs: ENABLED (prompts and tool arguments are excluded)."
+              : "Antigravity ACP local timing/count logs: DISABLED.",
+            "info",
+          );
+          return;
+        }
+
+        if (sub === "restart") {
+          await acpManager.recycle(ctx.cwd);
+          await refreshAccountIdentity(ctx.cwd);
+          if (process.env.PI_OFFLINE === undefined && resolveAcpWarmupMode() !== "off") {
+            await acpManager.warm(ctx.cwd);
+          }
+          emitCommandOutput(
+            ctx,
+            "Antigravity ACP host restarted. In-flight turns drain on the previous process; new turns use the fresh process.",
+            "info",
+          );
+          return;
+        }
+
+        if (sub === "clean") {
+          if (acpManager.getActiveTurn()) {
+            emitCommandOutput(
+              ctx,
+              "Wait for the active Antigravity turn to finish before running `/antigravity.acp clean`.",
+              "warning",
+            );
+            return;
+          }
+          const targetId = acpManager.getSnapshot().sessionId || persistedAcpSession?.sessionId;
+          if (!targetId) {
+            emitCommandOutput(ctx, "No linked Antigravity conversation to clean.", "info");
+            return;
+          }
+          pendingForkCandidate = undefined;
+          persistedAcpSession = undefined;
+          resumeSuppressed = true;
+          await acpManager.resetSession();
+          const cleaned = await cleanAgyConversation(targetId);
+          emitCommandOutput(
+            ctx,
+            cleaned
+              ? `Deleted Antigravity conversation copy (${targetId}). Pi kept its local chat transcript.`
+              : `Could not delete Antigravity conversation (${targetId}). Run \`agy conversations clean --yes ${targetId}\` manually if needed.`,
+            cleaned ? "info" : "warning",
+          );
+          return;
+        }
+
         if (sub === "reset") {
+          pendingForkCandidate = undefined;
           persistedAcpSession = undefined;
           resumeSuppressed = true;
           await acpManager.resetSession();
@@ -534,6 +685,7 @@ export default function (pi: ExtensionAPI): void {
         if (sub === "login") {
           if (ctx.hasUI) ctx.ui.notify("Launching `agy acp --login`…", "info");
           await runAgyLogin();
+          await refreshAccountIdentity(ctx.cwd);
           emitCommandOutput(ctx, "Antigravity CLI (`agy`) login completed.", "info");
           return;
         }
@@ -579,6 +731,7 @@ export default function (pi: ExtensionAPI): void {
           }
           const payload = forward.startsWith("/") ? forward : `/${forward}`;
           if (typeof pi.sendUserMessage === "function") {
+            nextAllowSlashCommand = true;
             pi.sendUserMessage(payload, { expandPromptTemplates: false });
           } else {
             emitCommandOutput(ctx, `Send this prompt in chat: ${payload}`, "info");
@@ -587,6 +740,8 @@ export default function (pi: ExtensionAPI): void {
         }
 
         const snap = acpManager.getSnapshot();
+        const hs = snap.hostStats;
+        const m = snap.lastMetrics;
         const lines = [
           "Antigravity ACP",
           `transport=${describeAntigravityTransport()}`,
@@ -596,14 +751,28 @@ export default function (pi: ExtensionAPI): void {
           `sessionId=${snap.sessionId || persistedAcpSession?.sessionId || "none"}`,
           `mode=${snap.mode}`,
           `autoApprove=${snap.autoApprove ? "enabled" : "disabled"}`,
-          `piToolsBridged=${snap.piToolsBridged}`,
+          `piToolsBridged=${snap.piToolsBridged} (server=${snap.bridgeServerName || "pi"})`,
           `activeModel=${snap.modelId || "default"}${snap.thoughtLevel ? ` (${snap.thoughtLevel})` : ""}`,
+          ...(hs
+            ? [
+                `host=starts:${hs.starts} startupMs:${hs.startupMs} activeSessions:${hs.activeSessions} draining:${hs.draining}`,
+              ]
+            : []),
+          `sessionStats=forks:${snap.forks ?? 0} rebuilds:${snap.rebuilds ?? 0} debug:${snap.debug ? "on" : "off"}`,
+          ...(m
+            ? [
+                `lastTurn=${m.model} (${m.thinkingLevel ?? "default"}) mode=${m.mode} source=${m.source} firstTokenMs=${m.firstTokenMs ?? "-"} elapsedMs=${m.elapsedMs ?? "-"} tools=${m.bridgedTools} (${m.toolsMs}ms) native=${m.nativeTools}`,
+              ]
+            : []),
           "",
           "Usage:",
           `  /antigravity.acp mode <${ACP_MODES.join("|")}>`,
           "  /antigravity.acp auto-approve <on|off>",
           "  /antigravity.acp commands",
           "  /antigravity.acp run /<command> [args]",
+          "  /antigravity.acp restart",
+          "  /antigravity.acp clean",
+          "  /antigravity.acp debug [on|off]",
           "  /antigravity.acp reset",
           "  /antigravity.acp login",
         ];
@@ -693,6 +862,7 @@ export default function (pi: ExtensionAPI): void {
     handler: async (_args, ctx) => {
       if (ctx.hasUI) ctx.ui.notify("Refreshing Antigravity models via `agy`…", "info");
       try {
+        await refreshAccountIdentity(ctx.cwd);
         if (typeof ctx.modelRegistry?.refresh === "function") {
           const result = await ctx.modelRegistry.refresh({
             force: true,
@@ -807,23 +977,64 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("antigravity.doctor", {
-    description: "Show sanitized Antigravity ACP provider diagnostics",
+    description: "Run active Antigravity ACP connectivity, sign-in, and loopback MCP diagnostics",
     handler: async (_args, ctx) => {
       const d = getLastDiagnostics();
-      const acpSnap = acpManager.getSnapshot();
       const credits = getAgyCreditsStatus();
+      const checks: string[] = [];
+      const bin = resolveAgyBinary();
+      checks.push(
+        bin
+          ? `cliCheck=ok (${bin})`
+          : "cliCheck=MISSING (install `agy` or set ANTIGRAVITY_ACP_BIN)",
+      );
+
+      if (bin) {
+        const login = await getAgyLoginStatus({ binary: bin });
+        checks.push(
+          login.signedIn
+            ? `authCheck=ok (account=${login.accountHash ? login.accountHash.slice(0, 12) : "signed-in"})`
+            : `authCheck=FAILED (${login.error || "run `agy login`"})`,
+        );
+        if (login.signedIn) {
+          try {
+            const health = await acpManager.checkHealth(ctx.cwd);
+            checks.push(
+              `acpCheck=ok (version=${health.agentVersion || "unknown"}, startupMs=${health.startupMs})`,
+            );
+            checks.push(`mcpLoopbackPing=${health.mcpPingOk ? "ok" : "skipped"}`);
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            checks.push(`acpCheck=FAILED (${redactSecrets(msg)})`);
+          }
+        }
+      }
+
+      const acpSnap = acpManager.getSnapshot();
+      const hs = acpSnap.hostStats;
+      const m = acpSnap.lastMetrics;
       const lines = [
         `provider=${PROVIDER_ID}`,
         `transport=${describeAntigravityTransport()}`,
-        `runtimeCli=${acpSnap.binaryPath || "agy"}`,
+        ...checks,
         `acpServerAlive=${acpSnap.alive}`,
         `acpAgentVersion=${acpSnap.agentVersion || "not-started"}`,
         `acpSessionId=${acpSnap.sessionId || persistedAcpSession?.sessionId || "none"}`,
-        `acpMode=${acpSnap.mode}`,
+        `acpMode=${acpSnap.mode}${acpSnap.mode === "auto" || acpSnap.mode === "accept-edits" ? " (warning: some native calls skip Pi approval)" : ""}`,
         `acpAutoApprove=${acpSnap.autoApprove ? "enabled" : "disabled"}`,
-        `piToolsBridged=${acpSnap.piToolsBridged}`,
+        `piToolsBridged=${acpSnap.piToolsBridged} (server=${acpSnap.bridgeServerName || "pi"})`,
         `aiCreditOverages=${credits.enabled ? "enabled" : "disabled"}`,
         ...(acpSnap.tierName ? [`acpTier=${acpSnap.tierName}`] : []),
+        ...(hs
+          ? [
+              `hostStats=starts:${hs.starts} startupMs:${hs.startupMs} activeSessions:${hs.activeSessions} draining:${hs.draining}`,
+            ]
+          : []),
+        ...(m
+          ? [
+              `lastTurnMetrics=model:${m.model} source:${m.source} firstTokenMs:${m.firstTokenMs ?? "-"} elapsedMs:${m.elapsedMs ?? "-"} bridgedTools:${m.bridgedTools}(${m.toolsMs}ms) nativeTools:${m.nativeTools}`,
+            ]
+          : []),
         `lastResolvedRuntimeModel=${d.resolvedRuntimeModel || "none"}`,
         `lastEndpoint=${d.endpoint || "none"}`,
         `lastStatus=${d.status ?? "none"}`,

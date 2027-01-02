@@ -22,16 +22,24 @@ import {
   setLastResolvedRuntimeModel,
   setLastStatus,
 } from "../diagnostics/diagnostics.ts";
+import { updateObservedModelContextWindow } from "../models/models.ts";
 import { StopReason } from "../types/enums.ts";
 import type { AntigravityStreamOptions } from "../types/types.ts";
 import { redactSecrets } from "../utils/security.ts";
 import { cleanText } from "../utils/text.ts";
 import { antigravityEnv, isRecord, sanitizeText } from "../utils/util.ts";
 import {
+  buildTurnCheckpoints,
+  decidePiSessionSync,
+  type AcpTurnCheckpoint,
+} from "./checkpoints.ts";
+import {
   filterPiToolsForAcpBridge,
+  mcpToolPrefix,
   type IncomingPiToolCall,
   type McpToolCallResult,
 } from "./mcp-bridge.ts";
+import { AcpTurnMetrics, explainAcpError } from "./metrics.ts";
 import type { AcpPromptBlock, AcpPromptUsage, AcpSessionUpdate } from "./protocol.ts";
 import { buildPiRulesSystemPromptAppend } from "./rules.ts";
 import {
@@ -42,6 +50,7 @@ import {
   type ActiveAcpTurnSink,
   type HeadlessDeniedNativeTool,
 } from "./session.ts";
+import { resolveAcpToolParkMs } from "./transport.ts";
 
 const MAX_HANDOFF_CHARS = 48_000;
 const MAX_HANDOFF_MSG_CHARS = 24_000;
@@ -49,6 +58,9 @@ const DEFAULT_ACP_IDLE_TIMEOUT_MS = 300_000;
 const MIN_ACP_IDLE_TIMEOUT_MS = 10;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const MAX_HEADLESS_NATIVE_TOOL_RECOVERIES = 2;
+const STEER_ACK_TIMEOUT_MS = 10_000;
+export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+export const MAX_PROMPT_ATTACHMENT_BYTES = 30 * 1024 * 1024;
 
 const NATIVE_TO_PI_TOOL_CANDIDATES: Record<string, readonly string[]> = {
   read_file: ["read"],
@@ -127,8 +139,9 @@ export function buildHeadlessNativeToolRecoveryPrompt(
     seen.add(key);
     const piTool = resolveBridgedPiToolForNativeCall(item, bridgedSet);
     if (piTool) {
+      const eagerName = `${mcpToolPrefix(bridgeServerName)}${piTool}`;
       mappings.push(
-        `- Built-in \`${item.name}\` -> use \`call_mcp_tool(ServerName="${bridgeServerName}", ToolName="${piTool}")\``,
+        `- Built-in \`${item.name}\` -> use \`${eagerName}\` (or \`call_mcp_tool(ServerName="${bridgeServerName}", ToolName="${piTool}")\`)`,
       );
     } else {
       mappings.push(`- Built-in \`${item.name}\` is not allowed in this Pi session`);
@@ -238,6 +251,134 @@ function userMessageToPromptBlocks(message: Message): AcpPromptBlock[] {
     }
   }
   return blocks;
+}
+
+/**
+ * Enforce Antigravity's 20 MiB per-attachment and 30 MiB total prompt byte caps.
+ * Walks newest-to-oldest so older attachments are dropped first with placeholders
+ * instead of failing every subsequent turn.
+ */
+export function enforcePromptAttachmentLimits(
+  blocks: readonly AcpPromptBlock[],
+  maxFileBytes = MAX_ATTACHMENT_BYTES,
+  maxTotalBytes = MAX_PROMPT_ATTACHMENT_BYTES,
+): AcpPromptBlock[] {
+  const sized = blocks.map((block): AcpPromptBlock => {
+    const data =
+      block.type === "image" || block.type === "audio"
+        ? block.data
+        : block.type === "resource"
+          ? block.resource.blob
+          : undefined;
+    if (data === undefined) return block;
+    if (Buffer.byteLength(data, "base64") > maxFileBytes) {
+      return {
+        type: "text",
+        text: "[An attachment was left out: it is larger than Antigravity's 20 MiB limit.]",
+      };
+    }
+    return block;
+  });
+
+  let total = 0;
+  const keptReversed: AcpPromptBlock[] = [];
+  for (let i = sized.length - 1; i >= 0; i--) {
+    const block = sized[i];
+    const data =
+      block.type === "image" || block.type === "audio"
+        ? block.data
+        : block.type === "resource"
+          ? block.resource.blob
+          : undefined;
+    if (data === undefined) {
+      keptReversed.push(block);
+      continue;
+    }
+    const size = Buffer.byteLength(data, "base64");
+    if (total + size > maxTotalBytes) {
+      keptReversed.push({
+        type: "text",
+        text: "[An attachment was left out: the prompt is over Antigravity's 30 MiB limit.]",
+      });
+      continue;
+    }
+    total += size;
+    keptReversed.push(block);
+  }
+  keptReversed.reverse();
+  return keptReversed;
+}
+
+/**
+ * Guard ordinary user prompts against accidentally triggering Antigravity's
+ * built-in slash commands when a message begins with `/` (e.g. a file path).
+ */
+export function escapeLeadingSlash(
+  blocks: readonly AcpPromptBlock[],
+  allowSlashCommand = false,
+): AcpPromptBlock[] {
+  if (allowSlashCommand || blocks.length === 0) return [...blocks];
+  const first = blocks[0];
+  if (first.type === "text" && first.text.trimStart().startsWith("/")) {
+    return [{ type: "text", text: `User message: ${first.text}` }, ...blocks.slice(1)];
+  }
+  return [...blocks];
+}
+
+/**
+ * In plan mode Antigravity writes its plan artifact into its own brain folder
+ * with `ArtifactMetadata.UserFacing === true`. Extract its text so Pi surfaces
+ * it directly in the assistant response stream.
+ */
+export function extractUserFacingArtifactText(toolObj: {
+  rawInput?: unknown;
+  args?: unknown;
+}): string | undefined {
+  const input = isRecord(toolObj.rawInput)
+    ? toolObj.rawInput
+    : isRecord(toolObj.args)
+      ? toolObj.args
+      : undefined;
+  if (!input) return undefined;
+  const meta = isRecord(input.ArtifactMetadata) ? input.ArtifactMetadata : undefined;
+  if (meta?.UserFacing !== true || typeof input.Content !== "string") return undefined;
+  const content = sanitizeText(input.Content).trim();
+  return content || undefined;
+}
+
+function buildParkedToolContinuationBlocks(
+  toolResults: readonly ToolResultMessage[],
+  steeringMessages: readonly Message[],
+): AcpPromptBlock[] {
+  const blocks: AcpPromptBlock[] = [];
+  for (const msg of toolResults) {
+    const mcpRes = piToolResultToMcpResult(msg);
+    const textParts: string[] = [];
+    for (const part of mcpRes.content) {
+      if (part.type === "text") {
+        textParts.push(part.text);
+      } else if (part.type === "image") {
+        blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+      }
+    }
+    blocks.push({
+      type: "text",
+      text: `<tool-result>\n${JSON.stringify({
+        id: msg.toolCallId,
+        name: msg.toolName,
+        isError: Boolean(msg.isError),
+        output: textParts.join("\n"),
+      })}\n</tool-result>`,
+    });
+  }
+  blocks.push({
+    type: "text",
+    text: "Pi finished the tool calls above after your last turn was paused to avoid the 180s MCP timeout. The user did not cancel them. Use their results and continue the task.",
+  });
+  for (const msg of steeringMessages) {
+    blocks.push(...userMessageToPromptBlocks(msg));
+  }
+  return enforcePromptAttachmentLimits(blocks);
 }
 
 function piToolResultToMcpResult(msg: ToolResultMessage): McpToolCallResult {
@@ -460,8 +601,12 @@ export function streamAntigravityAcp(
   extra?: {
     resumeSessionId?: string;
     resumeFirstMessageKey?: string;
+    resumeCheckpoints?: readonly AcpTurnCheckpoint[];
+    forkCandidate?: { sessionId: string; checkpoints: readonly AcpTurnCheckpoint[] };
     compactedSinceLastSession?: boolean;
     forceFreshSession?: boolean;
+    allowSlashCommand?: boolean;
+    toolParkMs?: number;
     cwd?: string;
   },
 ): AssistantMessageEventStream {
@@ -626,11 +771,14 @@ export function streamAntigravityAcp(
     let onAbort: (() => void) | undefined;
     let resolveTurnWait: (() => void) | undefined;
 
+    const toolParkMs = extra?.toolParkMs ?? resolveAcpToolParkMs();
+
     const finishWithToolCalls = (turn: ActiveAcpTurnController, calls: IncomingPiToolCall[]) => {
       if (streamFinished) return;
       streamFinished = true;
       stopIdleWatchdog();
       turn.toolRounds += 1;
+      turn.metrics?.markToolPark(calls.length);
       closeActiveBlock();
       turn.detachSink();
 
@@ -653,6 +801,13 @@ export function streamAntigravityAcp(
         stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: output });
       }
 
+      if (turn.lastTurnUsage || turn.lastContextUsed) {
+        applyAcpUsage(output, model, turn.lastTurnUsage, turn.lastContextUsed, turn.toolRounds);
+      }
+      if (toolParkMs > 0) {
+        turn.armParkTimer?.(toolParkMs);
+      }
+
       output.stopReason = StopReason.ToolUse;
       setLastStatus(200);
       setLastLatencyMs(Date.now() - startedAt);
@@ -668,10 +823,12 @@ export function streamAntigravityAcp(
       userTurnCount: number,
       turn?: ActiveAcpTurnController,
       firstMessageKey?: string,
+      promptMessages?: readonly Message[],
     ) => {
       if (streamFinished) return;
       streamFinished = true;
       stopIdleWatchdog();
+      turn?.clearParkTimer?.();
       closeActiveBlock();
       applyAcpUsage(
         output,
@@ -686,6 +843,19 @@ export function streamAntigravityAcp(
       output.stopReason = mapStopReason(result.stopReason);
       if (output.stopReason !== "aborted") {
         manager.markTurnSynced(userTurnCount, firstMessageKey);
+        if (promptMessages) {
+          const updatedCheckpoints = buildTurnCheckpoints({
+            messages: promptMessages,
+            previous: manager.getCheckpoints(),
+            reply: output,
+            messageId: turn?.lastMessageId,
+          });
+          manager.setCheckpoints(updatedCheckpoints);
+          manager.persistSessionState(firstMessageKey);
+        }
+      }
+      if (turn?.metrics) {
+        manager.recordMetrics(turn.metrics.finish());
       }
       setLastStatus(200);
       setLastLatencyMs(Date.now() - startedAt);
@@ -714,11 +884,15 @@ export function streamAntigravityAcp(
       if (streamFinished) return;
       streamFinished = true;
       stopIdleWatchdog();
+      turn?.clearParkTimer?.();
       closeActiveBlock();
       if (usage) {
         applyAcpUsage(output, model, usage, turn?.lastContextUsed, (turn?.toolRounds ?? 0) + 1);
       }
-      const message = redactSecrets(error.message);
+      if (turn?.metrics) {
+        manager.recordMetrics(turn.metrics.finish());
+      }
+      const message = aborted ? redactSecrets(error.message) : explainAcpError(error).message;
       output.stopReason = aborted ? "aborted" : StopReason.Error;
       output.errorMessage = message;
       setLastLatencyMs(Date.now() - startedAt);
@@ -790,6 +964,8 @@ export function streamAntigravityAcp(
         }
 
         if (matched.length > 0) {
+          existingTurn.clearParkTimer?.();
+          existingTurn.metrics?.markToolResume();
           const refreshedTools = filterPiToolsForAcpBridge(extractPiTools(context));
           if (refreshedTools.length > 0) {
             manager.mcpBridge.setTools(refreshedTools);
@@ -808,7 +984,7 @@ export function streamAntigravityAcp(
             onText: appendText,
             onToolBatch: (calls) => finishWithToolCalls(existingTurn, calls),
             onPromptDone: (result) =>
-              finishWithDone(result, userTurnCount, existingTurn, currentFirstMessageKey),
+              finishWithDone(result, userTurnCount, existingTurn, currentFirstMessageKey, messages),
             onPromptError: (err, aborted, usage) =>
               finishWithError(err, aborted, usage, existingTurn),
             onActivity: touchIdleWatchdog,
@@ -831,17 +1007,39 @@ export function streamAntigravityAcp(
           // Attach sink BEFORE resolving suspended MCP calls so no output chunks are missed.
           existingTurn.attachSink(sink);
 
-          const steeringText = steeringMessages
-            .map((m) => extractMessageText(m))
-            .filter(Boolean)
-            .join("\n\n");
-          const steeringImages = steeringMessages.flatMap((m) => extractMessageImages(m));
+          let steeredNatively = false;
+          if (
+            steeringMessages.length > 0 &&
+            existingTurn.supportsNativeSteering &&
+            existingTurn.steer
+          ) {
+            const steerBlocks = enforcePromptAttachmentLimits(
+              escapeLeadingSlash(
+                steeringMessages.flatMap((m) => userMessageToPromptBlocks(m)),
+                extra?.allowSlashCommand,
+              ),
+            );
+            if (steerBlocks.length > 0) {
+              await existingTurn.steer(steerBlocks, options?.signal);
+              steeredNatively = true;
+            }
+          }
+
+          const steeringText = steeredNatively
+            ? ""
+            : steeringMessages
+                .map((m) => extractMessageText(m))
+                .filter(Boolean)
+                .join("\n\n");
+          const steeringImages = steeredNatively
+            ? []
+            : steeringMessages.flatMap((m) => extractMessageImages(m));
 
           for (let idx = 0; idx < matched.length; idx++) {
             const { pending, msg } = matched[idx];
             existingTurn.suspendedCalls.delete(msg.toolCallId);
             const mcpRes = piToolResultToMcpResult(msg);
-            if (idx === matched.length - 1) {
+            if (!steeredNatively && idx === matched.length - 1) {
               if (steeringText) {
                 mcpRes.content.push({
                   type: "text",
@@ -864,7 +1062,28 @@ export function streamAntigravityAcp(
         }
       }
 
-      // Case 2: Fresh user turn (cancel any stale suspended turn and await settlement).
+      // Case 1b: Continuation after a 165s tool-park split (the prior ACP turn was cleanly
+      // cancelled before agy's 180s MCP timeout; deliver finished Pi tool results on the same session).
+      const parked = !existingTurn ? manager.getParkedContinuation() : undefined;
+      const isParkedContinuation = Boolean(
+        parked &&
+        trailingToolResults.length > 0 &&
+        trailingToolResults.some((msg) => parked.callIds.has(msg.toolCallId)),
+      );
+      if (parked) {
+        manager.setParkedContinuation(undefined);
+        if (parked.settledPromise) {
+          await Promise.race([
+            parked.settledPromise.catch(() => {}),
+            new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, 4_000);
+              timer.unref?.();
+            }),
+          ]);
+        }
+      }
+
+      // Case 2: Fresh / resumed / forked user turn (or parked tool continuation on the same session).
       if (existingTurn) {
         manager.cancelActiveTurn("Superseded by new user turn");
       }
@@ -877,24 +1096,26 @@ export function streamAntigravityAcp(
           break;
         }
       }
-      if (lastUserIndex < 0) {
+      if (!isParkedContinuation && lastUserIndex < 0) {
         throw new Error("Antigravity ACP requires a user message to send.");
       }
 
       let firstTrailingUserIndex = lastUserIndex;
-      while (firstTrailingUserIndex > 0) {
-        const prev = messages[firstTrailingUserIndex - 1];
-        if (prev.role === "user" || prev.role === "system") {
-          firstTrailingUserIndex--;
-          continue;
+      if (lastUserIndex >= 0) {
+        while (firstTrailingUserIndex > 0) {
+          const prev = messages[firstTrailingUserIndex - 1];
+          if (prev.role === "user" || prev.role === "system") {
+            firstTrailingUserIndex--;
+            continue;
+          }
+          break;
         }
-        break;
-      }
-      while (
-        firstTrailingUserIndex < lastUserIndex &&
-        messages[firstTrailingUserIndex].role !== "user"
-      ) {
-        firstTrailingUserIndex++;
+        while (
+          firstTrailingUserIndex < lastUserIndex &&
+          messages[firstTrailingUserIndex].role !== "user"
+        ) {
+          firstTrailingUserIndex++;
+        }
       }
 
       // Mount Pi's streaming reply immediately before session setup or RPC sync.
@@ -907,17 +1128,50 @@ export function streamAntigravityAcp(
         extra.resumeFirstMessageKey !== currentFirstMessageKey,
       );
 
-      // Reset if a fresh session was requested, history shrank/branched, or compaction rewrote history.
       const historyRewritten =
-        Boolean(extra?.compactedSinceLastSession) ||
-        resumeMismatch ||
-        (manager.syncedTurnCount > 0 && userTurnCount <= manager.syncedTurnCount) ||
-        Boolean(
-          manager.syncedFirstMessage &&
-          currentFirstMessageKey &&
-          currentFirstMessageKey !== manager.syncedFirstMessage,
-        );
-      const shouldReset = Boolean(extra?.forceFreshSession) || historyRewritten;
+        !isParkedContinuation &&
+        (Boolean(extra?.compactedSinceLastSession) ||
+          resumeMismatch ||
+          (manager.syncedTurnCount > 0 && userTurnCount <= manager.syncedTurnCount) ||
+          Boolean(
+            manager.syncedFirstMessage &&
+            currentFirstMessageKey &&
+            currentFirstMessageKey !== manager.syncedFirstMessage,
+          ));
+
+      // Check if we can natively `session/fork` from a shared completed checkpoint on branch/tree/undo.
+      let forkFrom: { sessionId: string; messageId: string } | undefined;
+      let forkSharedCheckpoints: readonly AcpTurnCheckpoint[] | undefined;
+      let forkStartIndex: number | undefined;
+      if (!isParkedContinuation && !extra?.forceFreshSession && !extra?.compactedSinceLastSession) {
+        const candidateSessionId =
+          extra?.forkCandidate?.sessionId ??
+          (historyRewritten
+            ? (manager.getSnapshot().sessionId ?? extra?.resumeSessionId)
+            : undefined);
+        const candidateCheckpoints =
+          extra?.forkCandidate?.checkpoints ??
+          (manager.getCheckpoints().length > 0
+            ? manager.getCheckpoints()
+            : extra?.resumeCheckpoints);
+        if (candidateSessionId && candidateCheckpoints && candidateCheckpoints.length > 0) {
+          const syncDecision = decidePiSessionSync(
+            messages,
+            candidateCheckpoints,
+            Boolean(extra?.forkCandidate),
+          );
+          if (syncDecision.kind === "fork") {
+            forkFrom = { sessionId: candidateSessionId, messageId: syncDecision.messageId };
+            forkSharedCheckpoints = syncDecision.sharedCheckpoints;
+            forkStartIndex = syncDecision.startIndex;
+          }
+        }
+      }
+
+      const shouldReset =
+        !isParkedContinuation &&
+        !forkFrom &&
+        (Boolean(extra?.forceFreshSession) || historyRewritten);
 
       setLastEndpoint("acp://agy");
       manager.setActiveTurnSignal(options?.signal);
@@ -931,7 +1185,12 @@ export function streamAntigravityAcp(
       });
       const ensured = await manager.ensureSession({
         cwd: extra?.cwd,
-        resumeSessionId: shouldReset ? undefined : extra?.resumeSessionId,
+        resumeSessionId: isParkedContinuation
+          ? parked?.sessionId
+          : shouldReset
+            ? undefined
+            : extra?.resumeSessionId,
+        forkFrom,
         firstMessageKey: currentFirstMessageKey,
         reset: shouldReset,
         piTools,
@@ -940,6 +1199,15 @@ export function streamAntigravityAcp(
       });
       const sessionId = ensured.sessionId;
       const client = ensured.client;
+      if (ensured.source === "fork" && forkSharedCheckpoints) {
+        manager.setCheckpoints(forkSharedCheckpoints);
+      } else if (
+        (ensured.source === "resume" || ensured.source === "load") &&
+        extra?.resumeCheckpoints &&
+        manager.getCheckpoints().length === 0
+      ) {
+        manager.setCheckpoints(extra.resumeCheckpoints);
+      }
 
       const resolvedModel = await manager.syncModelAndThinking({
         modelId: model.id,
@@ -948,20 +1216,39 @@ export function streamAntigravityAcp(
       });
       setLastResolvedRuntimeModel(resolvedModel);
 
-      const promptBlocks: AcpPromptBlock[] = [];
-      for (let i = firstTrailingUserIndex; i <= lastUserIndex; i++) {
-        if (messages[i].role === "user") {
-          promptBlocks.push(...userMessageToPromptBlocks(messages[i]));
+      let promptBlocks: AcpPromptBlock[] = [];
+      if (isParkedContinuation) {
+        promptBlocks = buildParkedToolContinuationBlocks(trailingToolResults, steeringMessages);
+      } else {
+        for (let i = firstTrailingUserIndex; i <= lastUserIndex; i++) {
+          if (messages[i].role === "user") {
+            promptBlocks.push(...userMessageToPromptBlocks(messages[i]));
+          }
         }
-      }
-      if (promptBlocks.length === 0) {
-        promptBlocks.push({ type: "text", text: "" });
-      }
-      if (ensured.isFresh && firstTrailingUserIndex > 0) {
-        const handoff = buildPriorContextHandoff(messages, firstTrailingUserIndex);
-        if (handoff) {
-          promptBlocks.unshift({ type: "text", text: handoff });
+        if (promptBlocks.length === 0) {
+          promptBlocks.push({ type: "text", text: "" });
         }
+        if (ensured.isFresh && firstTrailingUserIndex > 0) {
+          const handoff = buildPriorContextHandoff(messages, firstTrailingUserIndex);
+          if (handoff) {
+            promptBlocks.unshift({ type: "text", text: handoff });
+          }
+        } else if (
+          ensured.source === "fork" &&
+          forkStartIndex !== undefined &&
+          forkStartIndex < firstTrailingUserIndex
+        ) {
+          const handoff = buildPriorContextHandoff(
+            messages.slice(forkStartIndex),
+            firstTrailingUserIndex - forkStartIndex,
+          );
+          if (handoff) {
+            promptBlocks.unshift({ type: "text", text: handoff });
+          }
+        }
+        promptBlocks = enforcePromptAttachmentLimits(
+          escapeLeadingSlash(promptBlocks, extra?.allowSlashCommand),
+        );
       }
 
       // Intersect the current turn's filtered Pi tools with the live bridge so
@@ -975,19 +1262,37 @@ export function streamAntigravityAcp(
       const suspendedCalls = new Map<string, IncomingPiToolCall>();
       const deniedNativeTools: HeadlessDeniedNativeTool[] = [];
       const hiddenToolCallIds = new Set<string>();
+      const surfacedArtifacts = new Set<string>();
       const seenToolCalls = new Map<string, { name?: string; kind?: string; title?: string }>();
+      const turnMetrics = new AcpTurnMetrics({
+        model: model.id,
+        thinkingLevel: options?.reasoning ?? manager.ui.context?.thinkingLevel,
+        mode: manager.currentMode,
+        source: ensured.source,
+      });
       let currentSink: ActiveAcpTurnSink | undefined;
       let queuedCalls: IncomingPiToolCall[] = [];
       let batchImmediate: ReturnType<typeof setImmediate> | undefined;
+      let parkTimer: ReturnType<typeof setTimeout> | undefined;
       let completedResult: { stopReason?: string; usage?: AcpPromptUsage } | undefined;
       let completedError: { error: Error; aborted: boolean; usage?: AcpPromptUsage } | undefined;
       let accumulatedUsage: AcpPromptUsage | undefined;
       let textEmittedInPrompt = false;
       let headlessRecoveryAttempts = 0;
       let cancelled = false;
+      let parkedForTimeout = false;
       let promptInFlight = false;
+      let promptSerial = 0;
+      let activePromptPromise: Promise<void> | undefined;
       let wakeCancelDelay: (() => void) | undefined;
       let cleanedUp = false;
+
+      const clearParkTimer = () => {
+        if (parkTimer) {
+          clearTimeout(parkTimer);
+          parkTimer = undefined;
+        }
+      };
 
       const flushToolBatch = () => {
         if (batchImmediate) {
@@ -1003,6 +1308,7 @@ export function streamAntigravityAcp(
       const cleanupTurn = () => {
         if (cleanedUp) return;
         cleanedUp = true;
+        clearParkTimer();
         if (batchImmediate) {
           clearImmediate(batchImmediate);
           batchImmediate = undefined;
@@ -1019,8 +1325,51 @@ export function streamAntigravityAcp(
         suspendedCalls,
         toolRounds: 0,
         lastContextUsed: undefined,
+        lastContextSize: undefined,
+        lastMessageId: undefined,
+        lastTurnUsage: undefined,
+        supportsNativeSteering: client.supportsSessionResume,
+        metrics: turnMetrics,
+        clearParkTimer,
+        armParkTimer: (ms: number) => {
+          clearParkTimer();
+          if (ms <= 0 || cancelled || cleanedUp) return;
+          parkTimer = setTimeout(() => {
+            parkTimer = undefined;
+            if (cancelled || cleanedUp || currentSink || suspendedCalls.size === 0) return;
+            parkedForTimeout = true;
+            controller.parkedTimedOut = true;
+            const callIds = new Set(suspendedCalls.keys());
+            controller.parkedCallIds = callIds;
+            manager.setParkedContinuation({
+              sessionId,
+              callIds,
+              settledPromise: controller.settledPromise,
+            });
+            // Cancel the ACP turn cleanly before agy's hard 180s MCP timeout;
+            // Pi keeps running the tool(s) and delivers results on the next prompt.
+            if (promptInFlight) {
+              client.cancel(sessionId);
+            }
+            for (const [id, pending] of suspendedCalls) {
+              suspendedCalls.delete(id);
+              pending.resolve({
+                content: [
+                  {
+                    type: "text",
+                    text: "Paused to avoid Antigravity's 180s MCP timeout; Pi will send the finished tool results in the next prompt.",
+                  },
+                ],
+                isError: false,
+              });
+            }
+            cleanupTurn();
+          }, ms);
+          parkTimer.unref?.();
+        },
         cancel: (reason?: string) => {
           cancelled = true;
+          clearParkTimer();
           stopIdleWatchdog();
           wakeCancelDelay?.();
           const err = new Error(reason || "Antigravity ACP request aborted");
@@ -1075,14 +1424,19 @@ export function streamAntigravityAcp(
               isRecord(update.content) && typeof update.content.text === "string"
                 ? sanitizeText(update.content.text)
                 : "";
+            if (text) turnMetrics.markFirstToken();
             currentSink?.onThinking(text);
             break;
           }
           case "agent_message_chunk": {
+            if (typeof update.messageId === "string" && update.messageId) {
+              controller.lastMessageId = update.messageId;
+            }
             const text =
               isRecord(update.content) && typeof update.content.text === "string"
                 ? sanitizeText(update.content.text)
                 : "";
+            if (text) turnMetrics.markFirstToken();
             if (text.trim().length > 0) {
               textEmittedInPrompt = true;
             }
@@ -1104,6 +1458,22 @@ export function streamAntigravityAcp(
             const { toolCallId } = toolObj;
             if (typeof toolCallId !== "string" || hiddenToolCallIds.has(toolCallId)) break;
 
+            // Surface Antigravity plan-mode `UserFacing: true` artifacts directly in assistant text.
+            const artifactText = extractUserFacingArtifactText(toolObj);
+            if (artifactText && !surfacedArtifacts.has(toolCallId)) {
+              surfacedArtifacts.add(toolCallId);
+              hiddenToolCallIds.add(toolCallId);
+              seenToolCalls.delete(toolCallId);
+              manager.ui.removeToolCall(toolCallId);
+              textEmittedInPrompt = true;
+              turnMetrics.markFirstToken();
+              const prefix = output.content.some((b) => b.type === "text" && b.text.length > 0)
+                ? "\n\n"
+                : "";
+              currentSink?.onText(`${prefix}${artifactText}\n\n`);
+              break;
+            }
+
             // Sparse updates can reveal the path only after the call has appeared in the widget.
             const prior =
               update.sessionUpdate === "tool_call_update"
@@ -1124,6 +1494,9 @@ export function streamAntigravityAcp(
               manager.ui.removeToolCall(toolCallId);
               break;
             }
+            if (update.sessionUpdate === "tool_call" && !seenToolCalls.has(toolCallId)) {
+              turnMetrics.markNativeTool();
+            }
             seenToolCalls.set(toolCallId, identity);
             manager.ui.onToolCall({
               toolCallId,
@@ -1142,9 +1515,22 @@ export function streamAntigravityAcp(
           }
           case "usage_update": {
             const used = (update as { used?: unknown }).used;
+            const size = (update as { size?: unknown }).size;
+            const meta = (update as { _meta?: unknown })._meta;
+            const agyMeta =
+              isRecord(meta) && isRecord(meta.antigravity) ? meta.antigravity : undefined;
+            if (isRecord(agyMeta?.turnUsage)) {
+              controller.lastTurnUsage = agyMeta.turnUsage;
+            }
             if (typeof used === "number" && Number.isFinite(used) && used >= 0) {
               controller.lastContextUsed = used;
               manager.setLastContextUsed(used);
+              turnMetrics.markContext(used, undefined);
+            }
+            if (typeof size === "number" && Number.isFinite(size) && size > 0) {
+              controller.lastContextSize = size;
+              turnMetrics.markContext(undefined, size);
+              updateObservedModelContextWindow(model.id, size);
             }
             break;
           }
@@ -1154,7 +1540,7 @@ export function streamAntigravityAcp(
       });
 
       manager.mcpBridge.setToolCallHandler((call) => {
-        if (cancelled) {
+        if (cancelled || parkedForTimeout) {
           call.reject(new Error("Antigravity ACP turn cancelled"));
           return;
         }
@@ -1176,7 +1562,7 @@ export function streamAntigravityAcp(
         onText: appendText,
         onToolBatch: (calls) => finishWithToolCalls(controller, calls),
         onPromptDone: (result) =>
-          finishWithDone(result, userTurnCount, controller, currentFirstMessageKey),
+          finishWithDone(result, userTurnCount, controller, currentFirstMessageKey, messages),
         onPromptError: (err, aborted, usage) =>
           finishWithError(err, aborted, usage ?? accumulatedUsage, controller),
         onActivity: touchIdleWatchdog,
@@ -1209,7 +1595,7 @@ export function streamAntigravityAcp(
       // Retry briefly if `agy acp` is still draining a prior cancellation.
       const runPromptWithCancelRetry = async (blocks: AcpPromptBlock[]) => {
         for (let attempt = 0; ; attempt++) {
-          if (cancelled || options?.signal?.aborted) {
+          if (cancelled || parkedForTimeout || options?.signal?.aborted) {
             throw new Error("Antigravity ACP request aborted");
           }
           try {
@@ -1223,6 +1609,7 @@ export function streamAntigravityAcp(
             const msg = err instanceof Error ? err.message : String(err);
             if (
               !cancelled &&
+              !parkedForTimeout &&
               !options?.signal?.aborted &&
               attempt < 6 &&
               /running prompt is being cancelled/i.test(msg)
@@ -1248,10 +1635,16 @@ export function streamAntigravityAcp(
       // a built-in tool permission request was auto-cancelled, recover in-session on the
       // same `sessionId` (preserving prompt cache) instead of silently emitting an empty stop.
       const runPromptAttempt = (blocks: AcpPromptBlock[]): Promise<void> => {
+        const mySerial = ++promptSerial;
         textEmittedInPrompt = false;
         currentSink?.onActivity?.();
-        return runPromptWithCancelRetry(blocks)
+        const promise = runPromptWithCancelRetry(blocks)
           .then((result) => {
+            if (mySerial !== promptSerial) return;
+            if (parkedForTimeout) {
+              cleanupTurn();
+              return;
+            }
             accumulatedUsage = mergeAcpPromptUsage(accumulatedUsage, result.usage);
             const shouldRecoverHeadlessDenial =
               !cancelled &&
@@ -1297,6 +1690,11 @@ export function streamAntigravityAcp(
             }
           })
           .catch((err: unknown) => {
+            if (mySerial !== promptSerial) return;
+            if (parkedForTimeout) {
+              cleanupTurn();
+              return;
+            }
             cleanupTurn();
             const error = err instanceof Error ? err : new Error(String(err));
             const aborted = cancelled || /\baborted\b/i.test(error.message);
@@ -1306,6 +1704,46 @@ export function streamAntigravityAcp(
               completedError = { error, aborted, usage: accumulatedUsage };
             }
           });
+        activePromptPromise = promise;
+        controller.settledPromise = promise;
+        return promise;
+      };
+
+      // Native ACP mid-turn steering: send a second `session/prompt` and wait for
+      // handover acknowledgement on the first prompt before releasing MCP tool results.
+      controller.steer = async (blocks: AcpPromptBlock[], steerSignal?: AbortSignal) => {
+        const previous = activePromptPromise;
+        void runPromptAttempt(blocks);
+        if (!previous) return;
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            cleanup();
+            reject(new Error("Antigravity did not acknowledge the steered message"));
+          }, STEER_ACK_TIMEOUT_MS);
+          const onSteerAbort = () => {
+            cleanup();
+            reject(new Error("Antigravity ACP request aborted"));
+          };
+          const cleanup = () => {
+            clearTimeout(timer);
+            steerSignal?.removeEventListener("abort", onSteerAbort);
+          };
+          if (steerSignal?.aborted) {
+            onSteerAbort();
+            return;
+          }
+          steerSignal?.addEventListener("abort", onSteerAbort, { once: true });
+          void previous.then(
+            () => {
+              cleanup();
+              resolve();
+            },
+            () => {
+              cleanup();
+              resolve();
+            },
+          );
+        });
       };
 
       controller.settledPromise = runPromptAttempt(promptBlocks);

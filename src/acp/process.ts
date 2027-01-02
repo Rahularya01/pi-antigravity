@@ -9,18 +9,21 @@ import {
   type AcpPromptResult,
   type AcpRequestPermissionParams,
   type AcpRequestPermissionResult,
+  type AcpSessionForkParams,
   type AcpSessionLoadParams,
   type AcpSessionLoadResult,
   type AcpSessionNewParams,
   type AcpSessionNewResult,
+  type AcpSessionResumeParams,
   type AcpSessionUpdateNotification,
 } from "./protocol.ts";
 import { isAcpSandboxEnabled, resolveAcpAddDirs, resolveAgyBinary } from "./transport.ts";
 
 const DEFAULT_CLIENT_NAME = "pi-antigravity";
-const DEFAULT_CLIENT_VERSION = "0.18.0";
+const DEFAULT_CLIENT_VERSION = "0.19.0";
 const INITIALIZE_TIMEOUT_MS = 20_000;
 const CONTROL_TIMEOUT_MS = 20_000;
+const STDIN_CLOSE_GRACE_MS = 1_500;
 const STOP_GRACE_MS = 1_500;
 const SIGKILL_GRACE_MS = 2_000;
 const MAX_STDERR_LINES = 40;
@@ -87,6 +90,16 @@ export class AcpClient {
     return this.initResult?.agentCapabilities;
   }
 
+  get supportsSessionResume(): boolean {
+    const caps = this.initResult?.agentCapabilities?.sessionCapabilities;
+    return isRecord(caps) && Boolean(caps.resume);
+  }
+
+  get supportsSessionFork(): boolean {
+    const caps = this.initResult?.agentCapabilities?.sessionCapabilities;
+    return isRecord(caps) && Boolean(caps.fork);
+  }
+
   get stderrTail(): string {
     return this.stderrLines.join("\n");
   }
@@ -133,6 +146,28 @@ export class AcpClient {
   ): Promise<AcpSessionLoadResult> {
     const rpc = this.requireRpc();
     return rpc.request<AcpSessionLoadResult>("session/load", params, {
+      signal,
+      timeoutMs: CONTROL_TIMEOUT_MS,
+    });
+  }
+
+  async resumeSession(
+    params: AcpSessionResumeParams,
+    signal?: AbortSignal,
+  ): Promise<AcpSessionLoadResult> {
+    const rpc = this.requireRpc();
+    return rpc.request<AcpSessionLoadResult>("session/resume", params, {
+      signal,
+      timeoutMs: CONTROL_TIMEOUT_MS,
+    });
+  }
+
+  async forkSession(
+    params: AcpSessionForkParams,
+    signal?: AbortSignal,
+  ): Promise<AcpSessionNewResult> {
+    const rpc = this.requireRpc();
+    return rpc.request<AcpSessionNewResult>("session/fork", params, {
       signal,
       timeoutMs: CONTROL_TIMEOUT_MS,
     });
@@ -207,12 +242,15 @@ export class AcpClient {
       }
 
       let settled = false;
+      let sigtermTimer: ReturnType<typeof setTimeout> | undefined;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
       let sigkillDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
       const done = (result: AcpStopResult) => {
         if (settled) return;
         settled = true;
-        clearTimeout(killTimer);
-        clearTimeout(sigkillDeadlineTimer);
+        if (sigtermTimer) clearTimeout(sigtermTimer);
+        if (killTimer) clearTimeout(killTimer);
+        if (sigkillDeadlineTimer) clearTimeout(sigkillDeadlineTimer);
         child.off("exit", onExit);
         child.off("close", onExit);
         resolve(result);
@@ -221,19 +259,32 @@ export class AcpClient {
       child.once("exit", onExit);
       child.once("close", onExit);
 
-      const killTimer = setTimeout(() => {
-        sigkillDeadlineTimer = setTimeout(() => done("unconfirmed"), SIGKILL_GRACE_MS);
+      const escalateToSigterm = () => {
+        killTimer = setTimeout(() => {
+          sigkillDeadlineTimer = setTimeout(() => done("unconfirmed"), SIGKILL_GRACE_MS);
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            done("exited");
+          }
+        }, STOP_GRACE_MS);
         try {
-          child.kill("SIGKILL");
+          child.kill("SIGTERM");
         } catch {
-          done("exited");
+          // Still wait for exit or escalation if graceful termination fails.
         }
-      }, STOP_GRACE_MS);
-      try {
-        child.stdin?.end();
-        child.kill("SIGTERM");
-      } catch {
-        // Still wait for exit or escalation if graceful termination fails.
+      };
+
+      // Close stdin first so `agy acp` can flush and persist conversations cleanly before SIGTERM.
+      if (child.stdin && !child.stdin.destroyed) {
+        try {
+          child.stdin.end();
+        } catch {
+          // Fall through to SIGTERM escalation.
+        }
+        sigtermTimer = setTimeout(escalateToSigterm, STDIN_CLOSE_GRACE_MS);
+      } else {
+        escalateToSigterm();
       }
     })
       .catch(() => "unconfirmed" as const)

@@ -141,8 +141,25 @@ export type AcpSessionLoadResult = {
   _meta?: Record<string, unknown>;
 };
 
+export type AcpSessionResumeParams = {
+  sessionId: string;
+  cwd: string;
+  mcpServers: AcpMcpServer[];
+  _meta?: Record<string, unknown>;
+};
+
+export type AcpSessionForkParams = {
+  sessionId: string;
+  cwd: string;
+  mcpServers: AcpMcpServer[];
+  _meta?: Record<string, unknown>;
+};
+
 export type AcpPromptBlock =
-  { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string }
+  | { type: "audio"; data: string; mimeType: string }
+  | { type: "resource"; resource: { uri: string; mimeType: string; blob: string } };
 
 export type AcpPromptParams = {
   sessionId: string;
@@ -205,6 +222,12 @@ export type AcpSessionUpdate =
       sessionUpdate: "usage_update";
       used?: number;
       size?: number;
+      _meta?: {
+        antigravity?: {
+          turnUsage?: AcpPromptUsage;
+        };
+        [key: string]: unknown;
+      };
     }
   | {
       sessionUpdate: "config_option_update";

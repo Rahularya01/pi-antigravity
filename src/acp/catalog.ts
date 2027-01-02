@@ -1,13 +1,15 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { buildAntigravityCatalog, type AntigravityCatalog } from "../models/grouping.ts";
 import { ANTIGRAVITY_MODELS, ANTIGRAVITY_ROUTING } from "../models/models.ts";
 import type { ModelInfoRaw } from "../types/types.ts";
 import { redactSecrets } from "../utils/security.ts";
 import type { AcpConfigOption, AcpModelInfo } from "./protocol.ts";
 import { AcpClient } from "./process.ts";
-import { resolveAgyBinary } from "./transport.ts";
+import { resolveAgyBinary, resolveQuotaWarningPercent } from "./transport.ts";
 
 const CLI_COMMAND_TIMEOUT_MS = 15_000;
+const SAFE_CONVERSATION_ID_RE = /^[a-zA-Z0-9][\w-]+$/;
 
 export type AcpDiscoveredModels = {
   catalog: AntigravityCatalog;
@@ -225,9 +227,13 @@ function formatReset(resetIso: string | undefined): string {
 }
 
 /**
- * Format tab-separated `agy usage` output into a readable summary.
+ * Format tab-separated `agy usage` output into a readable summary, highlighting
+ * pools at or below `warningPercent` with `[LOW QUOTA]`.
  */
-export function formatAgyUsageOutput(stdout: string): string {
+export function formatAgyUsageOutput(
+  stdout: string,
+  warningPercent = resolveQuotaWarningPercent(),
+): string {
   const lines = stdout
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -258,7 +264,11 @@ export function formatAgyUsageOutput(stdout: string): string {
     out.push(pool);
     for (const row of rows) {
       const resetText = row.reset ? ` (resets in ${formatReset(row.reset)})` : "";
-      out.push(`  ${row.label}: ${progressBar(row.pct)} ${row.pctText}${resetText}`);
+      const lowTag =
+        warningPercent > 0 && row.pct !== undefined && row.pct <= warningPercent
+          ? " [LOW QUOTA]"
+          : "";
+      out.push(`  ${row.label}: ${progressBar(row.pct)} ${row.pctText}${lowTag}${resetText}`);
     }
   }
   return out.join("\n");
@@ -326,5 +336,62 @@ export async function runAgyLogin(options?: {
       detail ||
         `agy acp --login exited with code ${res.code ?? "unknown"}. Run \`agy login\` in your terminal.`,
     );
+  }
+}
+
+/**
+ * Extract a privacy-preserving SHA-256 account hash from `agy login --status` output
+ * so cached session links stay isolated across Antigravity account switches.
+ */
+export function parseAgyAccountHash(statusOutput: string): string | undefined {
+  const email = /[\w.+-]+@[\w.-]+/.exec(statusOutput)?.[0];
+  return email ? createHash("sha256").update(email.toLowerCase()).digest("hex") : undefined;
+}
+
+export async function getAgyLoginStatus(options?: {
+  binary?: string;
+  signal?: AbortSignal;
+}): Promise<{ signedIn: boolean; accountHash?: string; error?: string }> {
+  try {
+    const res = await runAgySubcommand(["login", "--status"], {
+      binary: options?.binary,
+      signal: options?.signal,
+      timeoutMs: 10_000,
+    });
+    if (res.code !== 0) {
+      return {
+        signedIn: false,
+        error: redactSecrets((res.stderr || res.stdout).trim()) || "Signed out",
+      };
+    }
+    return {
+      signedIn: true,
+      accountHash: parseAgyAccountHash(res.stdout),
+    };
+  } catch (error) {
+    return {
+      signedIn: false,
+      error: redactSecrets(error instanceof Error ? error.message : String(error)),
+    };
+  }
+}
+
+/**
+ * Permanently delete a saved Antigravity conversation by ID using `agy conversations clean --yes <id>`.
+ */
+export async function cleanAgyConversation(
+  sessionId: string,
+  options?: { binary?: string; signal?: AbortSignal },
+): Promise<boolean> {
+  if (!SAFE_CONVERSATION_ID_RE.test(sessionId)) return false;
+  try {
+    const res = await runAgySubcommand(["conversations", "clean", "--yes", sessionId], {
+      binary: options?.binary,
+      signal: options?.signal,
+      timeoutMs: 15_000,
+    });
+    return res.code === 0;
+  } catch {
+    return false;
   }
 }

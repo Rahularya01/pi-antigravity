@@ -1,27 +1,59 @@
 export {
   buildCatalogFromAcpModels,
+  cleanAgyConversation,
   discoverAcpModels,
   fetchAcpUsage,
   formatAcpModelsList,
   formatAgyUsageOutput,
+  getAgyLoginStatus,
+  parseAgyAccountHash,
   parseAgyModelsOutput,
   runAgyLogin,
   type AcpDiscoveredModels,
 } from "./catalog.ts";
+export {
+  buildTurnCheckpoints,
+  decidePiSessionSync,
+  findForkBoundary,
+  groupPiMessages,
+  isValidCheckpointsArray,
+  type AcpTurnCheckpoint,
+  type PiMessageGroup,
+  type PiSessionSyncDecision,
+} from "./checkpoints.ts";
 export {
   estimatePiContextTokens,
   exceedsContextGuardLimit,
   getContextGuardLimitTokens,
 } from "./context-guard.ts";
 export {
+  AcpHost,
+  getSharedAcpHost,
+  shutdownAllSharedAcpHosts,
+  type AcpHostBackend,
+  type AcpHostListener,
+  type AcpHostOptions,
+  type AcpHostStats,
+} from "./host.ts";
+export {
   ACP_NATIVE_EQUIVALENT_PI_TOOLS,
   PiMcpToolBridge,
   buildPiToolsSystemPromptAppend,
+  computeBridgeServerName,
   filterPiToolsForAcpBridge,
+  mcpToolPrefix,
+  shortMcpToolName,
   type IncomingPiToolCall,
   type McpToolCallResult,
   type PiToolCallHandler,
 } from "./mcp-bridge.ts";
+export {
+  AcpTurnMetrics,
+  explainAcpError,
+  type AcpErrorCategory,
+  type AcpTurnMetricsSnapshot,
+  type AcpTurnSource,
+} from "./metrics.ts";
 export {
   AcpClient,
   type AcpClientOptions,
@@ -47,10 +79,12 @@ export {
   type AcpRequestHandler,
   type AcpRequestPermissionParams,
   type AcpRequestPermissionResult,
+  type AcpSessionForkParams,
   type AcpSessionLoadParams,
   type AcpSessionLoadResult,
   type AcpSessionNewParams,
   type AcpSessionNewResult,
+  type AcpSessionResumeParams,
   type AcpSessionUpdate,
   type AcpSessionUpdateNotification,
   type AcpToolLocation,
@@ -61,9 +95,14 @@ export {
   type JsonRpcResponse,
 } from "./protocol.ts";
 export {
+  MAX_ATTACHMENT_BYTES,
+  MAX_PROMPT_ATTACHMENT_BYTES,
   buildHeadlessNativeToolRecoveryPrompt,
   buildPriorContextHandoff,
+  enforcePromptAttachmentLimits,
+  escapeLeadingSlash,
   extractPiTools,
+  extractUserFacingArtifactText,
   resolveBridgedPiToolForNativeCall,
   streamAntigravityAcp,
 } from "./provider.ts";
@@ -83,12 +122,15 @@ export {
   type ActiveAcpTurnController,
   type ActiveAcpTurnSink,
   type HeadlessDeniedNativeTool,
+  type SessionPersistencePayload,
 } from "./session.ts";
 export {
   IMAGE_ASPECT_RATIOS,
   agySettingsPath,
+  classifyImageFailure,
   detectImageMimeFromBuffer,
   executeAcpSearch,
+  findBrainGeneratedImage,
   generateAcpImage,
   getAgyCreditsStatus,
   parseImageCommandArgs,
@@ -106,16 +148,22 @@ export {
 export {
   ACP_AUTH_SENTINEL,
   ACP_MODES,
+  ACP_WARMUP_MODES,
   describeAntigravityTransport,
   isAcpApiKey,
   isAcpAutoApproveEnabled,
   isAcpSandboxEnabled,
   isValidAcpMode,
   resolveAcpAddDirs,
+  resolveAcpHostIdleMs,
   resolveAcpInitialMode,
+  resolveAcpToolParkMs,
+  resolveAcpWarmupMode,
   resolveAgyBinary,
   resolveAntigravityTransport,
+  resolveQuotaWarningPercent,
   type AcpMode,
+  type AcpWarmupMode,
   type AntigravityTransport,
 } from "./transport.ts";
 export { AcpUiBridge } from "./ui.ts";

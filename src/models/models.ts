@@ -384,6 +384,25 @@ export function applyAntigravityCatalog(catalog: AntigravityCatalog): void {
   currentRouting = catalog.routing;
 }
 
+/**
+ * Update the in-memory catalog's observed context window for a model when `agy acp`
+ * reports a live `usage_update.size` value during a session.
+ */
+export function updateObservedModelContextWindow(modelId: string, observedSize: number): boolean {
+  if (!Number.isFinite(observedSize) || observedSize <= 0) return false;
+  const rounded = Math.round(observedSize);
+  let changed = false;
+  const nextModels = currentModels.map((model) => {
+    if (model.id !== modelId || model.contextWindow === rounded) return model;
+    changed = true;
+    return { ...model, contextWindow: rounded };
+  });
+  if (changed) {
+    currentModels = nextModels;
+  }
+  return changed;
+}
+
 /** Resolve public model id + thinking effort to Antigravity runtime model id. */
 export function getAntigravityRequestModelId(modelId: string, effort: string | undefined): string {
   // A selected model can outlive a catalog refresh (for example in a resumed

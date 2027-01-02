@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.19.0] - 2027-01-02
+
+### Added
+
+- **Single shared warm multiplexed `AcpHost` (`src/acp/host.ts`):** Main chat sessions, out-of-band helpers, `/antigravity.search`, and `/antigravity.image` now share one workspace `agy acp` process routed by `sessionId` (cutting idle memory from ~780 MB across 3 processes to ~260 MB), with adaptive pre-sign-in warmup (`ANTIGRAVITY_ACP_WARMUP`), 60-minute idle reaping (`ANTIGRAVITY_ACP_HOST_IDLE_MS`), and graceful `recycle()` draining.
+- **Eager first-class Pi MCP tools (`_meta["antigravity/alwaysLoad"]: true`):** Advertise bridged Pi tools with `antigravity/alwaysLoad` and deterministic 64-char safe short names, strip undeclared synthetic `toolSummary` arguments, rotate server names deterministically (`pi_<hash8>`) on toolset changes to avoid stale tool caches, recognize `mcp_<server>_*` calls in internal permission checks, and block cross-origin requests (`Origin` header -> HTTP 403).
+- **165-second tool-park turn splitting (`ANTIGRAVITY_ACP_TOOL_PARK_MS`):** Cleanly cancels parked ACP prompts before `agy`'s hard 180s MCP timeout when long-running Pi tools execute, then resumes seamlessly on the same ACP `sessionId` with the finished `toolResult`s.
+- **Native `session/resume` & `session/fork` with per-turn checkpoints (`src/acp/checkpoints.ts`):** Prefer `session/resume` when advertised, persist canonical SHA-256 turn checkpoints paired with `agent_message_chunk.messageId`, and fork natively via `session/fork` (`_meta.jetbrains.air.fork.messageId`) on Pi `session_before_fork` and `session_tree` instead of discarding the conversation.
+- **Native ACP mid-turn steering:** When supported by `agy`, dispatch queued user steering messages as a second `session/prompt` and await handover acknowledgement before resolving parked MCP tool calls, falling back to `<user_steering_message>` injection on legacy servers.
+- **Active `/antigravity.doctor`, turn metrics, account isolation & cleanup commands (`src/acp/metrics.ts`):** `/antigravity.doctor` now runs live CLI, `agy login --status`, ACP initialization, and authenticated loopback MCP `ping` probes; added `/antigravity.acp restart`, `/antigravity.acp clean`, `/antigravity.acp debug [on|off]`, per-turn TTFT/tool-wait/native-tool metrics, SHA-256 account-hash session isolation, and `[LOW QUOTA]` highlights in `/antigravity.usage` (`ANTIGRAVITY_QUOTA_WARNING_PERCENT`).
+
+### Changed
+
+- **Hardened ACP image generation & ephemeral cleanup:** `generateAcpImage` runs on an ephemeral session in the shared warm host, sends up to 16 project-relative reference images as real ACP `image` content blocks, discovers outputs from `brain/<sessionId>/` top-level by mtime with magic-byte sniffing, classifies 503/quota/policy/auth failures cleanly, and cleans up ephemeral Antigravity conversations (`agy conversations clean --yes <id>`) and brain folders after completion (including out-of-band helper sessions).
+- **Prompt, plan, usage, error & shutdown hardening:** Escape leading `/` on ordinary user prompts (bypassed for `/antigravity.acp run /...`), enforce Antigravity's 20 MiB/file and 30 MiB total attachment caps, inline plan-mode `UserFacing: true` artifacts directly into assistant text, persist observed `usage_update.size` context windows, attach actionable next-step hints to ACP errors, rethrow fatal auth/quota errors during resume/fork instead of masking them, and close `stdin` with a 1.5s flush grace window before `SIGTERM`.
+- **Maintenance & dependencies:** Removed dead pre-0.17.0 code and unused exports (#194), and bumped the `ws` resolution to `8.23.4` to clear high-severity WebSocket advisories in dev dependencies.
+
 ## [0.18.0] - 2026-12-27
 
 ### Added

@@ -120,6 +120,41 @@ export function resolveAcpInitialMode(): AcpMode {
   return "default";
 }
 
+export const ACP_WARMUP_MODES = ["adaptive", "always", "off"] as const;
+export type AcpWarmupMode = (typeof ACP_WARMUP_MODES)[number];
+
+export function resolveAcpWarmupMode(): AcpWarmupMode {
+  const raw = antigravityEnv("ACP_WARMUP")?.trim().toLowerCase();
+  if (raw === "adaptive" || raw === "always" || raw === "off") return raw;
+  return "adaptive";
+}
+
+export function resolveAcpHostIdleMs(): number {
+  const raw = antigravityEnv("ACP_HOST_IDLE_MS");
+  if (raw === undefined || raw === "") return 60 * 60_000;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return 60 * 60_000;
+  if (parsed === 0) return 0;
+  return Math.max(1_000, Math.floor(parsed));
+}
+
+export function resolveAcpToolParkMs(): number {
+  const raw = antigravityEnv("ACP_TOOL_PARK_MS");
+  if (raw === undefined || raw === "") return 165_000;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return 165_000;
+  if (parsed === 0) return 0;
+  return Math.max(50, Math.floor(parsed));
+}
+
+export function resolveQuotaWarningPercent(): number {
+  const raw = antigravityEnv("QUOTA_WARNING_PERCENT");
+  if (raw === undefined || raw === "") return 10;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) return 10;
+  return parsed;
+}
+
 export function describeAntigravityTransport(): string {
   const bin = resolveAgyBinary();
   return bin
